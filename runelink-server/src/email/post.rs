@@ -16,7 +16,7 @@ use super::{
     imap::{Folder, FolderKind},
     names_of,
     parse::{self, Address, Email},
-    set_display_name,
+    send, set_display_name,
 };
 use crate::{
     auth::Authorization,
@@ -24,6 +24,7 @@ use crate::{
     queries::{
         self,
         email::{DeletedEmail, PendingEmail},
+        outgoing_emails::{Outgoing, Status},
     },
 };
 
@@ -81,6 +82,21 @@ impl Syncer {
         } = pending;
         let pool = &*self.state.db_pool;
         let mailbox = &self.mailbox;
+        if sent
+            && let Some(header_id) = &email.header_id
+            && let Some(outgoing) = queries::outgoing_emails::find_sent(
+                pool,
+                mailbox.server_id,
+                header_id,
+            )
+            .await?
+        {
+            // Some providers save it before they confirm that it was sent
+            if outgoing.status == Status::Sending {
+                return Ok(());
+            }
+            return self.link_sent(id, outgoing).await;
+        }
         // Its copy among the sent emails may be saved after others arrive
         if !sent
             && email.from.address == mailbox.address
@@ -177,8 +193,17 @@ impl Syncer {
         if hidden_quote.is_some() {
             email.metadata.insert("quote_hidden".into(), json!(true));
         }
+        if !sent {
+            // It opens the post again, even if a member just closed it
+            queries::outgoing_emails::want_archived(
+                pool,
+                chain.thread_id,
+                None,
+            )
+            .await?;
+        }
         let message = new_message(id, author, email, reply_to);
-        let sent = self
+        let posted = self
             .state
             .actors
             .import_message(
@@ -188,7 +213,7 @@ impl Syncer {
                 Authorization::host(),
             )
             .await;
-        let message_id = match sent {
+        let message_id = match posted {
             Ok(message) => message.id,
             // Posted before this was interrupted
             Err(ApiError::DuplicateMessage(message)) => message.id,
@@ -202,6 +227,40 @@ impl Syncer {
             message_id,
             hidden_quote.as_deref(),
             &header_ids,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Record that an email is one that a member sent from here.
+    async fn link_sent(
+        &self,
+        email_id: Uuid,
+        outgoing: Outgoing,
+    ) -> ApiResult<()> {
+        let message_id = outgoing.message_id;
+        if outgoing.status == Status::Unknown {
+            send::update(
+                &self.state,
+                &outgoing,
+                Status::Done,
+                time::Duration::ZERO,
+                json!({ "status": "sent", "sent": true }),
+            )
+            .await?;
+        }
+        let mut tx = self.state.db_pool.begin().await?;
+        let chain_id =
+            queries::outgoing_emails::upsert_chain(&mut *tx, message_id)
+                .await?;
+        queries::email::update_posted(
+            &mut tx,
+            email_id,
+            chain_id,
+            message_id,
+            None,
+            &[],
         )
         .await?;
         tx.commit().await?;
@@ -353,8 +412,9 @@ impl Syncer {
         )
         .await?
         {
-            let archived =
-                !chain.folders.iter().any(|name| inbox.contains(name));
+            let archived = chain.wanted_archived.unwrap_or_else(|| {
+                !chain.folders.iter().any(|name| inbox.contains(name))
+            });
             let mut titles = folders
                 .iter()
                 .filter(|folder| {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use mail_parser::{MessageParser, PartKind};
 use runelink_types::metadata::Metadata;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::html;
@@ -21,7 +21,7 @@ const MAX_HTML_TIME: Duration = Duration::from_secs(2);
 const MAX_RECIPIENTS: usize = 50;
 const MAX_ATTACHMENTS: usize = 50;
 const MAX_NAME_CHARS: usize = 200;
-const MAX_SUBJECT_CHARS: usize = 500;
+pub const MAX_SUBJECT_CHARS: usize = 500;
 /// Below the limit for all metadata of a message.
 const MAX_METADATA_BYTES: usize = 48 * 1024;
 /// The most emails that one can refer to. More are only sent on purpose.
@@ -248,7 +248,11 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
         > MAX_METADATA_BYTES
     {
         for key in ["reply_to", "to", "cc", "attachments"] {
-            email.remove(key);
+            if let Some(Value::Array(list)) = email.remove(key) {
+                email
+                    .entry(format!("{key}_count"))
+                    .or_insert(json!(list.len()));
+            }
         }
         email.insert("truncated".into(), json!(true));
     }
@@ -357,7 +361,7 @@ fn is_invisible(c: char) -> bool {
 }
 
 /// One line of text, such as a subject.
-fn clean_line(text: &str, max_chars: usize) -> String {
+pub fn clean_line(text: &str, max_chars: usize) -> String {
     let words = text
         .split(|c: char| c.is_whitespace() || c.is_control())
         .map(|word| word.replace(is_invisible, ""))
@@ -509,6 +513,18 @@ pub fn text_hash(email: &Email, fingerprint: &[u8; 32]) -> [u8; 32] {
     metadata.remove("dmarc");
     let references = json!(email.references).to_string();
     hash([&*email.body, &references, &json!(metadata).to_string()])
+}
+
+/// The subject of a reply to an email with this one.
+pub fn reply_subject(subject: &str) -> String {
+    let is_reply = subject
+        .get(..3)
+        .is_some_and(|start| start.eq_ignore_ascii_case("re:"));
+    if is_reply {
+        subject.into()
+    } else {
+        format!("Re: {subject}").trim_end().into()
+    }
 }
 
 /// A subject without what replies change about it, to compare it.

@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use super::{
     EmailError, EmailResult, MIN_RETRY_DELAY, Syncer,
     imap::{Connection, Folder, FolderKind, Headers, ImapError, RawEmail},
-    parse,
+    parse, uid_validity,
 };
 use crate::queries::{self, email::Copy};
 
@@ -106,18 +106,12 @@ impl Syncer {
         let state = self.state.clone();
         let pool = &*state.db_pool;
         let address = self.config.address.clone();
-        let imap = &self.config.imap;
         let mut conn = pool.acquire().await?;
         queries::email::upsert_folder(
             &mut conn,
             &address,
             &folder.name,
-            &format!(
-                "{validity} for {} on {}:{}",
-                imap.username.as_ref().unwrap_or(&address),
-                imap.host,
-                imap.port
-            ),
+            &uid_validity(&self.config, validity),
         )
         .await?;
         let known =

@@ -150,9 +150,37 @@ impl OwnerActor for ServerActor {
     {
         let owner = TextChannelOwner::Server(server_id);
         let mut tx = begin_checked(ctx, owner, state, &auth).await?;
+        if !auth.is_host() {
+            apply_to_emails(&mut tx, &op).await?;
+        }
         let outcome = apply(ctx, server_id, state, &mut tx, op).await?;
         Ok((tx, outcome))
     }
+}
+
+/// What a member does to a post is also about its emails: closing it archives
+/// them, and it can only be deleted while it has none.
+async fn apply_to_emails(
+    conn: &mut PgConnection,
+    op: &ServerOp,
+) -> ApiResult<()> {
+    match op {
+        ServerOp::UpdateThread { thread_id, update } => {
+            if update.archived.is_some() {
+                queries::outgoing_emails::want_archived(
+                    conn,
+                    *thread_id,
+                    update.archived,
+                )
+                .await?;
+            }
+        }
+        ServerOp::DeleteThread(thread_id) => {
+            queries::outgoing_emails::check_deletable(conn, *thread_id).await?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 async fn apply(

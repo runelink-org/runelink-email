@@ -7,6 +7,7 @@ use runelink_types::{
     host::Host,
     message::{Message, MessageContent, MessageId, MessageUpdate, NewMessage},
 };
+use serde_json::Value;
 use sqlx::PgConnection;
 use time::{Duration, OffsetDateTime};
 use tokio::sync::{Mutex, RwLockReadGuard, RwLockWriteGuard, mpsc};
@@ -19,7 +20,10 @@ use super::{
 use crate::{
     auth::Authorization,
     error::{ApiError, ApiResult},
-    queries,
+    queries::{
+        self,
+        outgoing_emails::{Outgoing, Status},
+    },
 };
 
 #[derive(Debug)]
@@ -31,6 +35,23 @@ pub(super) enum ChannelOp {
         update: MessageUpdate,
     },
     Delete(MessageId),
+    /// Store the email to send for a message, along with what the message says
+    /// about it, unless that changed since `updated_at`.
+    CreateEmail {
+        outgoing: Box<Outgoing>,
+        updated_at: OffsetDateTime,
+        details: Value,
+    },
+    /// Change the status of an email, along with what its message says about
+    /// it, and leave it alone for a while. `created_at` tells it apart from an
+    /// earlier one of the message.
+    UpdateEmail {
+        message_id: MessageId,
+        created_at: OffsetDateTime,
+        status: Status,
+        wait: Duration,
+        details: Value,
+    },
 }
 
 pub(super) fn spawn(
@@ -187,6 +208,17 @@ async fn execute(
     }
     let now = clock.next(&mut tx, text_channel_id, sent_at(&op)).await?;
     let is_delete = matches!(op, ChannelOp::Delete(_));
+    if let ChannelOp::Update { message_id, .. } | ChannelOp::Delete(message_id) =
+        &op
+        && !auth.is_host()
+    {
+        queries::outgoing_emails::check_changeable(
+            &mut tx,
+            &[message_id.as_uuid()],
+            is_delete,
+        )
+        .await?;
+    }
     let mut message = apply(&mut tx, host, text_channel_id, op, now).await?;
     tx.commit().await?;
     // Deleting again keeps the first deletion, which clients have, so they
@@ -263,6 +295,50 @@ async fn apply(
                 now,
             )
             .await
+        }
+        ChannelOp::CreateEmail {
+            outgoing,
+            updated_at,
+            details,
+        } => {
+            let message_id = outgoing.message_id;
+            if !queries::outgoing_emails::insert(
+                &mut *conn, &outgoing, updated_at,
+            )
+            .await?
+            {
+                return Err(ApiError::Conflict("The message changed".into()));
+            }
+            queries::outgoing_emails::annotate(
+                &mut *conn, message_id, &details, now,
+            )
+            .await?;
+            queries::messages::get_by_id(conn, host, message_id).await
+        }
+        ChannelOp::UpdateEmail {
+            message_id,
+            created_at,
+            status,
+            wait,
+            details,
+        } => {
+            if !queries::outgoing_emails::update_status(
+                &mut *conn, message_id, created_at, status, wait,
+            )
+            .await?
+            {
+                return Err(ApiError::Conflict("The message changed".into()));
+            }
+            queries::outgoing_emails::annotate(
+                &mut *conn, message_id, &details, now,
+            )
+            .await?;
+            // So that answers to it are found to be
+            if let Status::Sent | Status::Unknown = status {
+                queries::outgoing_emails::upsert_chain(&mut *conn, message_id)
+                    .await?;
+            }
+            queries::messages::get_by_id(conn, host, message_id).await
         }
     }
 }

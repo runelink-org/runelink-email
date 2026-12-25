@@ -1,7 +1,8 @@
 //! Syncs mailboxes into servers of this host, which is what makes it an email
 //! adapter. Each mailbox has a private server with a forum, where each chain
 //! of replies is a post. The mailbox decides what the emails are and where
-//! they belong, so changes only go from it to the server.
+//! they belong. Members only ask for changes, which [`send`] makes in the
+//! mailbox.
 //!
 //! Syncing takes two steps, so that emails are posted oldest first whichever
 //! folder they are in: [`sync`] stores the emails it finds, and [`post`]
@@ -12,6 +13,7 @@ mod html;
 mod imap;
 pub mod parse;
 mod post;
+pub mod send;
 mod sync;
 
 use std::{
@@ -95,6 +97,7 @@ pub async fn run(state: AppState, config: MailboxConfig) {
             }
         }
     };
+    tokio::spawn(send::run(state, config, syncer.mailbox.clone()));
     loop {
         let Err(error) = syncer.run().await;
         let delay = match error {
@@ -147,7 +150,9 @@ impl Syncer {
             Connection::open(&self.config.imap, &self.config.address).await?;
         loop {
             let started = Instant::now();
-            let folders = connection.folders(&self.config.folders).await?;
+            let mut folders = connection.folders(&self.config.folders).await?;
+            self.change_mailbox(&mut connection, &folders).await?;
+            folders.retain(|folder| folder.kind != FolderKind::Drafts);
             // Without it, its emails would seem to be deleted
             let inbox = folders
                 .iter()
@@ -301,6 +306,13 @@ async fn create_mailbox(
     };
     queries::email::insert_mailbox(&*state.db_pool, &mailbox).await?;
     Ok(mailbox)
+}
+
+/// What a folder's UIDs are valid for, along with the IMAP account.
+fn uid_validity(config: &MailboxConfig, validity: u32) -> String {
+    let imap = &config.imap;
+    let username = imap.username.as_ref().unwrap_or(&config.address);
+    format!("{validity} for {username} on {}:{}", imap.host, imap.port)
 }
 
 async fn create_forum(

@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT c.id, t.id AS \"thread_id?\"\n        FROM email_chains c\n        LEFT JOIN server_threads t ON t.id = c.thread_id\n        WHERE c.mailbox = $1\n            AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.chain_id = c.id)\n            AND NOT EXISTS (\n                SELECT 1 FROM messages m\n                WHERE m.text_channel_id = t.text_channel_id\n                    AND m.deleted_at IS NULL\n            )\n            -- Emails that were just sent are yet to be found in the mailbox\n            AND NOT EXISTS (\n                SELECT 1 FROM outgoing_emails o\n                JOIN messages m ON m.id = o.message_id\n                WHERE m.id = t.starter_message_id\n                    AND NOT o.is_draft\n                    AND o.status IN ('sent', 'unknown', 'done')\n                    AND m.deleted_at IS NULL\n            );\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "email_chains",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "thread_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "server_threads",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e0984bf9875b1b80f11d4f39ef55fad1fea04b89c17c6004c8f1d316fb0888fb"
+}

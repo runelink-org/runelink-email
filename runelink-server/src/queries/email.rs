@@ -354,6 +354,7 @@ pub async fn get_pending(
 pub struct Chain {
     pub id: Uuid,
     pub base_subject: String,
+    pub thread_id: ServerThreadId,
     pub text_channel_id: TextChannelId,
 }
 
@@ -367,7 +368,7 @@ pub async fn get_chains(
     let chains = sqlx::query_as!(
         Chain,
         r#"
-        SELECT c.id, c.base_subject, t.text_channel_id
+        SELECT c.id, c.base_subject, t.id AS thread_id, t.text_channel_id
         FROM email_chains c
         JOIN server_threads t ON t.id = c.thread_id
         WHERE c.mailbox = $1 AND c.id IN (
@@ -594,6 +595,15 @@ pub async fn get_empty_chains(
                 SELECT 1 FROM messages m
                 WHERE m.text_channel_id = t.text_channel_id
                     AND m.deleted_at IS NULL
+            )
+            -- Emails that were just sent are yet to be found in the mailbox
+            AND NOT EXISTS (
+                SELECT 1 FROM outgoing_emails o
+                JOIN messages m ON m.id = o.message_id
+                WHERE m.id = t.starter_message_id
+                    AND NOT o.is_draft
+                    AND o.status IN ('sent', 'unknown', 'done')
+                    AND m.deleted_at IS NULL
             );
         "#,
         mailbox,
@@ -625,6 +635,8 @@ pub struct ChainState {
     pub related_thread_id: Option<ServerThreadId>,
     pub folders: Vec<String>,
     pub unread: i64,
+    /// What a member asked for, until the mailbox is changed.
+    pub wanted_archived: Option<bool>,
 }
 
 pub async fn get_chain_states(
@@ -635,13 +647,14 @@ pub async fn get_chain_states(
         ChainState,
         r#"
         SELECT
-            t.id AS thread_id,
-            t.updated_at,
+            t.id AS "thread_id!",
+            t.updated_at AS "updated_at!",
             t.archived_at IS NOT NULL AS "archived!",
             t.metadata AS "metadata: Json<Metadata>",
             r.thread_id AS "related_thread_id: ServerThreadId",
             COALESCE(copies.folders, '{}') AS "folders!",
-            COALESCE(copies.unread, 0) AS "unread!"
+            COALESCE(copies.unread, 0) AS "unread!",
+            c.wanted_archived
         FROM email_chains c
         JOIN server_threads t ON t.id = c.thread_id
         LEFT JOIN email_chains r ON r.id = c.related_chain_id

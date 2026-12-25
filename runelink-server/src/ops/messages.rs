@@ -30,6 +30,7 @@ pub async fn create(
 ) -> ApiResult<Message> {
     match state.config.locality(&text_channel_ref.host) {
         Locality::Local => {
+            crate::email::send::check_metadata(new_message.metadata.as_ref())?;
             let author = Requirement::Poster(new_message.author.clone());
             state
                 .actors
@@ -398,6 +399,9 @@ pub async fn update(
 ) -> ApiResult<Message> {
     match target {
         MessageTarget::Local(location) => {
+            crate::email::send::check_metadata(
+                message_update.metadata.as_ref().and_then(Option::as_ref),
+            )?;
             state
                 .actors
                 .update_message(

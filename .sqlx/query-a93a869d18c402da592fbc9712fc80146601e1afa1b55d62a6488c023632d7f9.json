@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH message AS (\n            SELECT id FROM messages\n            WHERE id = $1 AND updated_at = $2 AND deleted_at IS NULL\n            FOR UPDATE\n        )\n        INSERT INTO outgoing_emails (\n            message_id, is_draft, status, header_id, base_subject, recipients,\n            content, created_at\n        )\n        SELECT id, $3, $4, $5, $6, $7, $8, $9 FROM message;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Bytea",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a93a869d18c402da592fbc9712fc80146601e1afa1b55d62a6488c023632d7f9"
+}

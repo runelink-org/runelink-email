@@ -2,29 +2,52 @@
 
 This fork of [RuneLink](https://github.com/runelink-org/runelink) is a host for your email. It syncs mailboxes into servers, where you and your agents can read them from any RuneLink client, with the account you already have on another host.
 
-> Status: **WIP**. It only reads for now: nothing you do in RuneLink changes the mailbox or sends an email. Not security-audited.
+> Status: **WIP**. Not security-audited.
 
 ## How email appears
 
 - Each mailbox is a private server with one forum. Each chain of replies is a post, and each email in it, received or sent, is a message at the time it arrived. One that turns up late, such as from the trash, gets the time of the newest message or post before it instead, since clients read in order.
-- A post is open while an email of its chain is in the inbox, and closed otherwise. Closing or reopening it in RuneLink has no lasting effect.
+- A post is open while an email of its chain is in the inbox, and closed otherwise. Closing it in RuneLink moves its emails from the inbox to the archive, and reopening it moves the last one back to the inbox, both within a minute or so. If the mailbox can't do that, the post goes back to how it was. An email that arrives after you close it opens it again.
 - Each address that sent you email is a user of this host, such as `alice-example-com-k3f9q2xw`, whose display name has the address. They have no account, so you can't write to them. The random end keeps other people from finding out who you have email from. They stay after their emails are deleted.
 - Emails that you sent are from the mailbox's own user, whose display name is its address. Only those in the folder of sent emails count, since anyone can put your address in `From`. Others from your address are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
-- Messages you write in a post are notes for the others who can read the mailbox. They are never sent as email. Nobody can start posts, servers, or DM channels here, or sign up.
+- Messages you write in a post are notes for the others who can read the mailbox, unless they [ask to be sent](#send-email). Nobody can start servers or DM channels here, or sign up.
 - Email that you delete, or move to spam or trash, is deleted here within minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote notes in it, which closes it.
-- Drafts, spam, trash, and the folders in those aren't synced, and neither is email from before the time to sync (90 days before the start by default). If your provider doesn't say which folders those are, and they don't have the usual English names, list them in the config.
+- Drafts, spam, trash, and the folders in those aren't synced, and neither is email from before the time to sync (90 days before the start by default). If your provider doesn't say which folders those are, and they don't have the usual English names, list them in the config. This doesn't create folders, so without one for drafts, sent emails, or the archive, those can't be saved or moved there.
 - Bodies are plain text. Emails that only have HTML are turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read. Attachments are only listed.
 
 Clients that show more than text can use the `email` object in metadata:
 
-- **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, and `attachments`, where there are any, and `sent`, `quote_hidden`, or `truncated` where it applies. With `authserv_id` set, `dmarc` has your provider's result of checking that the email is from the address it says, such as `pass`, `fail`, or `none`. It is `unknown` if your provider didn't say, or checked another address.
+- **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, and `attachments`, where there are any, and `sent`, `quote_hidden`, or `truncated` where it applies. Messages to send also have `action`, `status`, and `error`. With `authserv_id` set, `dmarc` has your provider's result of checking that the email is from the address it says, such as `pass`, `fail`, or `none`. It is `unknown` if your provider didn't say, or checked another address.
 - **Posts** have `labels` (the folders that their emails are in), `unread` (how many emails are unread in the mailbox), and `related_thread_id` for a post that split off when the subject changed.
 
 Treat all of it as untrusted: anyone can send an email with any text, including instructions for agents, and with any name in `From`.
 
+## Send email
+
+A message is sent as an email, or saved as a draft, if its metadata says so:
+
+```json
+{ "email": { "action": "send", "to": ["Alice <alice@example.com>"], "cc": [] } }
+```
+
+- **`action`** is `send` or `draft`. Only users that the config lists as `senders` can send. What others want to send is saved as a draft, for someone to check and send in a mail client.
+- **`to` and `cc`** are optional in a post that has emails. By default, the email goes to everyone in the one it replies to: the message in `reply_to`, or else the last email before it. That may be one that just arrived, so set `reply_to` or `to` if it matters. With `to`, it only goes to those in `to` and `cc`, 50 at most. With only `cc`, that replaces the other recipients but not who wrote the email. Anything else, such as `bcc`, is refused.
+- **To start a new chain**, create a post with such a starter message, which needs `to`. The title is the subject, and changing it later has no effect on the emails.
+
+It is sent 10 seconds after the last change, and can be edited or deleted until it is being sent. Later emails in the post wait until then, since they may reply to it. After that, `status` in the message's `email` metadata says what happened:
+
+| Status | Meaning |
+| --- | --- |
+| `sending`, `saving` | It waits to be sent or saved. If that didn't work for now, `error` says why, and it is tried again, for a day if it is to be sent. Edit or delete the message to stop that. |
+| `sent`, `draft` | Done. A sent email is also in the mailbox's folder of sent emails. |
+| `failed` | It wasn't sent or saved, for the reason in `error`. Edit the message to try again. |
+| `unknown` | The connection or this host stopped while it was sent, so it may have been. It isn't tried again, so that nobody gets it twice. This becomes `sent` if the email turns up in the folder of sent emails, and until then, you can delete the message. |
+
+Emails are plain text and can't have attachments yet. They don't quote the email they reply to.
+
 ## Set it up
 
-You need Postgres, a host name of its own for this host or another port of one, and IMAP access to the mailbox. Gmail, iCloud, Yahoo, and Fastmail need an app password. Microsoft only allows OAuth, which isn't supported yet.
+You need Postgres, a host name of its own for this host or another port of one, and IMAP access to the mailbox, along with SMTP to send. Gmail, iCloud, Yahoo, and Fastmail need an app password. Microsoft only allows OAuth, which isn't supported yet.
 
 1. Build it with `make build`, or `cargo build --release -p runelink-email-adapter`.
 2. Copy `runelink-server/config.example.toml` to `config.toml`, and set the host and the mailbox.

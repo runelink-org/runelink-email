@@ -73,7 +73,10 @@ use crate::{
     config::HostConfig,
     db::{self, DbPool},
     error::{ApiError, ApiResult},
-    queries,
+    queries::{
+        self,
+        outgoing_emails::{Outgoing, Status},
+    },
     ws::{ClientWsManager, FederationWsManager},
 };
 
@@ -1077,6 +1080,44 @@ impl Actors {
         let mailbox = self.channel(text_channel_id).await?;
         let op = ChannelOp::Update { message_id, update };
         send(mailbox, op, auth).await
+    }
+
+    /// Store the email to send for a message, along with what the message says
+    /// about it. This is a conflict if that changed since `updated_at`.
+    pub async fn create_email(
+        &self,
+        outgoing: Outgoing,
+        updated_at: OffsetDateTime,
+        details: serde_json::Value,
+    ) -> ApiResult<Message> {
+        let mailbox = self.channel(outgoing.text_channel_id).await?;
+        let op = ChannelOp::CreateEmail {
+            outgoing: Box::new(outgoing),
+            updated_at,
+            details,
+        };
+        send(mailbox, op, Authorization::host()).await
+    }
+
+    /// Change the status of an email, along with what its message says about
+    /// it, and leave it alone for a while. This is a conflict if the message
+    /// changed, so that it is no longer that email.
+    pub async fn update_email(
+        &self,
+        outgoing: &Outgoing,
+        status: Status,
+        wait: time::Duration,
+        details: serde_json::Value,
+    ) -> ApiResult<Message> {
+        let mailbox = self.channel(outgoing.text_channel_id).await?;
+        let op = ChannelOp::UpdateEmail {
+            message_id: outgoing.message_id,
+            created_at: outgoing.created_at,
+            status,
+            wait,
+            details,
+        };
+        send(mailbox, op, Authorization::host()).await
     }
 
     pub async fn delete_message(

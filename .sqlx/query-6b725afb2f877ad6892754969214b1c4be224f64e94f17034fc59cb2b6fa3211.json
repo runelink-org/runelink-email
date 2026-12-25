@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM outgoing_emails\n        WHERE message_id = ANY($1) AND (\n            status IN ('ready', 'failed')\n            OR $2 AND (is_draft OR status = 'unknown')\n        );\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b725afb2f877ad6892754969214b1c4be224f64e94f17034fc59cb2b6fa3211"
+}

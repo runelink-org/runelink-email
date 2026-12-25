@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE email_chains SET wanted_archived = $2 WHERE thread_id = $1;",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1467f2ff9b1abd2ac5588cf870a0a6d7d4fb265d5d86694fe8e35dda47276ae6"
+}
