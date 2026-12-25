@@ -73,15 +73,10 @@ struct Syncer {
     /// The user that the mailbox's own emails are from.
     owner: UserRef,
     unreadable: HashMap<Place, Unreadable>,
-    /// Whether an email was left out since connecting, so that the next attempt
-    /// gets further.
-    got_further: bool,
-    /// The first email that was read when the connection last ended.
-    suspect: Option<Place>,
     /// Whether to read emails one by one, to find one that can't be read.
     is_careful: bool,
-    /// When the last sync of all folders started.
-    synced_at: Option<OffsetDateTime>,
+    has_synced: bool,
+    retry_delay: Duration,
 }
 
 /// Sync a mailbox for as long as the host runs.
@@ -98,24 +93,20 @@ pub async fn run(state: AppState, config: MailboxConfig) {
             }
         }
     };
-    delay = MIN_RETRY_DELAY;
-    let mut has_synced = false;
     loop {
-        let Err(error) = syncer.run(&mut has_synced, &mut delay).await;
-        if std::mem::take(&mut syncer.got_further) {
-            delay = MIN_RETRY_DELAY;
-        }
+        let Err(error) = syncer.run().await;
         // Trying a wrong password often can lock the account
         if matches!(error, EmailError::Imap(ImapError::Login(_))) {
-            delay = MAX_RETRY_DELAY;
+            syncer.retry_delay = MAX_RETRY_DELAY;
         }
+        let delay = syncer.retry_delay;
         log::warn!(
             "Syncing mailbox {address} stopped and starts again in {} s: \
              {error}",
             delay.as_secs()
         );
         tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(MAX_RETRY_DELAY);
+        syncer.retry_delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
@@ -130,42 +121,27 @@ impl Syncer {
                 Some(mailbox) => mailbox,
                 None => create_mailbox(state, config).await?,
             };
-        let owner = queries::email::find_sender(pool, &mailbox.address, "")
-            .await?
-            .ok_or_else(|| {
-                ApiError::Internal("The mailbox has no user".into())
-            })?;
+        let owner = UserRef::new(
+            mailbox.owner_name.clone(),
+            state.config.public_host().clone(),
+        );
         let syncer = Self {
             state: state.clone(),
             config: config.clone(),
             mailbox,
-            owner: UserRef::new(
-                owner.user_name,
-                state.config.public_host().clone(),
-            ),
+            owner,
             unreadable: HashMap::new(),
-            got_further: false,
-            suspect: None,
             is_careful: false,
-            synced_at: None,
+            has_synced: false,
+            retry_delay: MIN_RETRY_DELAY,
         };
-        queries::email::update_imap_account(
-            pool,
-            &syncer.mailbox.address,
-            &imap_account(config),
-        )
-        .await?;
         // Before connecting, so that it happens even if that fails
         syncer.remove_access().await?;
         Ok(syncer)
     }
 
     /// Sync until something fails.
-    async fn run(
-        &mut self,
-        has_synced: &mut bool,
-        delay: &mut Duration,
-    ) -> Result<std::convert::Infallible, EmailError> {
+    async fn run(&mut self) -> Result<std::convert::Infallible, EmailError> {
         let mut connection =
             Connection::open(&self.config.imap, &self.config.address).await?;
         loop {
@@ -176,13 +152,13 @@ impl Syncer {
                 .iter()
                 .find(|folder| folder.kind == FolderKind::Inbox)
                 .ok_or(ImapError::NoInbox)?;
-            self.sync(&mut connection, &folders).await?;
-            self.post(&folders).await?;
-            *delay = MIN_RETRY_DELAY;
-            if !*has_synced {
+            let synced_at = self.sync(&mut connection, &folders).await?;
+            self.post(&folders, synced_at).await?;
+            self.retry_delay = MIN_RETRY_DELAY;
+            if !self.has_synced {
                 // Now, so that they aren't told about each old email
                 self.invite_users().await?;
-                *has_synced = true;
+                self.has_synced = true;
                 log::info!("Synced mailbox {}", self.config.address);
             }
             // New emails are found in the inbox until all folders are due
@@ -195,8 +171,8 @@ impl Syncer {
                     break;
                 }
                 tokio::time::sleep(PAUSE).await;
-                self.sync_folder(&mut connection, inbox).await??;
-                self.post(&folders).await?;
+                self.sync_folder(&mut connection, inbox).await?;
+                self.post(&folders, synced_at).await?;
             }
         }
     }
@@ -316,26 +292,11 @@ async fn create_mailbox(
         address: address.clone(),
         server_id: server.id,
         forum_channel_id,
+        owner_name: owner.name,
         synced_since: (OffsetDateTime::now_utc() - history).date(),
-        imap_account: imap_account(config),
     };
-    let mut tx = state.db_pool.begin().await?;
-    queries::email::insert_mailbox(&mut *tx, &mailbox).await?;
-    // No email comes from an empty address
-    let owner = queries::email::Sender {
-        user_name: owner.name,
-        display_name: None,
-    };
-    queries::email::upsert_sender(&mut *tx, address, "", &owner).await?;
-    tx.commit().await?;
+    queries::email::insert_mailbox(&*state.db_pool, &mailbox).await?;
     Ok(mailbox)
-}
-
-/// What UIDs are valid for, along with the folder's validity.
-fn imap_account(config: &MailboxConfig) -> String {
-    let imap = &config.imap;
-    let username = imap.username.as_ref().unwrap_or(&config.address);
-    format!("{username} on {}:{}", imap.host, imap.port)
 }
 
 async fn create_forum(

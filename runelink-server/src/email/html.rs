@@ -16,8 +16,6 @@ use html5ever::{
 /// How much to read before looking at the time.
 const CHUNK_BYTES: usize = 4 * 1024;
 const MAX_QUOTE_DEPTH: usize = 5;
-/// Longer than any host name.
-const MAX_BASE_CHARS: usize = 300;
 /// More text than this is cut off anyway.
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
@@ -62,8 +60,6 @@ struct Writer {
     is_hidden: bool,
     /// The target of the open link, and where its text starts.
     link: Option<(String, usize)>,
-    /// Where links without a host lead.
-    base: Option<String>,
 }
 
 impl TokenSink for Sink {
@@ -117,7 +113,7 @@ impl Writer {
                 self.end_link();
                 self.link = attribute(tag, "href")
                     .or_else(|| attribute(tag, "xlink:href"))
-                    .and_then(|href| link_target(href, self.base.as_deref()))
+                    .and_then(link_target)
                     .map(|target| (target, self.text.len()));
                 if &*tag.name == "area" {
                     if let Some(description) = attribute(tag, "alt") {
@@ -125,18 +121,6 @@ impl Writer {
                     }
                     self.end_link();
                 }
-            }
-            // Only its host, since every link shows it
-            "base" if self.base.is_none() => {
-                self.base = attribute(tag, "href").and_then(|href| {
-                    let base = without_spaces(href).replace('\\', "/");
-                    let (scheme, rest) = base.split_once("//")?;
-                    let host = rest.split('/').next()?;
-                    // What is before the `@` can look like another host
-                    let host = host.rsplit('@').next()?;
-                    let base = format!("{scheme}//{host}");
-                    Some(base.chars().take(MAX_BASE_CHARS).collect())
-                });
             }
             "img" => {
                 if let Some(description) = attribute(tag, "alt") {
@@ -234,7 +218,7 @@ fn attribute<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
 }
 
 /// Where a link leads, unless that is in the email itself or nowhere.
-fn link_target(href: &str, base: Option<&str>) -> Option<String> {
+fn link_target(href: &str) -> Option<String> {
     let target = without_spaces(href);
     if target.is_empty() || target.starts_with('#') {
         return None;
@@ -245,16 +229,12 @@ fn link_target(href: &str, base: Option<&str>) -> Option<String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
     };
-    match (target.split_once(':'), base) {
-        (Some((scheme, _)), _) if is_scheme(scheme) => {
+    match target.split_once(':') {
+        Some((scheme, _)) if is_scheme(scheme) => {
             let is_code = ["javascript", "data", "cid"]
                 .iter()
                 .any(|code| scheme.eq_ignore_ascii_case(code));
             (!is_code).then_some(target)
-        }
-        // Browsers read `\` as `/`
-        (_, Some(base)) if !target.replace('\\', "/").starts_with("//") => {
-            Some(format!("{target} on {base}"))
         }
         _ => Some(target),
     }
@@ -339,10 +319,6 @@ mod tests {
             ),
             ("<a href='//evil.example'>a</a>", "a (//evil.example)"),
             (
-                "<base href='https://evil.example'><a href='/x'>a</a>",
-                "a (/x on https://evil.example)",
-            ),
-            (
                 "<a href='https://a.b'><div><img alt='Open it'></div></a>c",
                 "Open it (https://a.b)\nc",
             ),
@@ -352,16 +328,6 @@ mod tests {
         ] {
             assert_eq!(text_of(html), text, "{html}");
         }
-    }
-
-    #[test]
-    fn crafted_html_gives_little_text() {
-        let base = "b".repeat(70_000);
-        let html = format!(
-            "<base href='https://{base}/'>{}",
-            "<a href=x>y</a>".repeat(60_000)
-        );
-        assert!(text_of(&html).len() < 2 * MAX_TEXT_BYTES);
     }
 
     #[test]

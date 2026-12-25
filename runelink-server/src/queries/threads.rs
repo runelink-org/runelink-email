@@ -386,26 +386,6 @@ pub async fn get_access(
     })
 }
 
-/// Whether a thread's text channel has no messages, except deleted ones.
-pub async fn is_empty(
-    executor: impl PgExecutor<'_>,
-    thread_id: ServerThreadId,
-) -> ApiResult<bool> {
-    let is_empty = sqlx::query_scalar!(
-        r#"
-        SELECT NOT EXISTS (
-            SELECT 1 FROM server_threads t
-            JOIN messages m ON m.text_channel_id = t.text_channel_id
-            WHERE t.id = $1 AND m.deleted_at IS NULL
-        ) AS "is_empty!";
-        "#,
-        thread_id.as_uuid(),
-    )
-    .fetch_one(executor)
-    .await?;
-    Ok(is_empty)
-}
-
 /// Change a thread's title, metadata, or archival, if it hasn't changed
 /// since `expected_updated_at`.
 pub async fn update(

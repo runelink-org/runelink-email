@@ -10,7 +10,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::html;
-use crate::queries::email::Quotable;
 
 /// Longer texts are cut off, as they come many to a page.
 const MAX_BODY_CHARS: usize = 20_000;
@@ -39,8 +38,6 @@ pub struct Email {
     pub subject: Option<String>,
     pub from: Address,
     pub body: String,
-    /// The length of the body before what it quotes at the end, if it does.
-    pub quote_start: Option<usize>,
     /// Shown by clients that know about emails.
     pub metadata: Metadata,
 }
@@ -152,12 +149,6 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
     let from = sender(&message);
 
     let (body, is_body_cut_off) = body(&message);
-    // What a forwarded email quotes is the point of it
-    let quote_start = subject
-        .as_deref()
-        .is_none_or(|subject| !is_forward(subject))
-        .then(|| quote_start(&body))
-        .flatten();
 
     let ids = |list: Option<mail_parser::TextList>, nearest_first: bool| {
         let ids = list
@@ -267,7 +258,6 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
         subject,
         from,
         body,
-        quote_start,
         metadata: email,
     }
 }
@@ -507,25 +497,23 @@ fn split_prefix(subject: &str) -> Option<(&str, &str)> {
         .then(|| (word, rest.trim_start()))
 }
 
-/// A hash of what an email says, apart from how it was delivered.
-pub fn text_hash(email: &Email) -> [u8; 32] {
+/// A hash of an email's ID and what it says, which is the same if it arrived
+/// twice, such as directly and through a list. Without an ID, only its
+/// `fingerprint` can tell.
+pub fn text_hash(email: &Email, fingerprint: &[u8; 32]) -> [u8; 32] {
+    let Some(header_id) = &email.header_id else {
+        return *fingerprint;
+    };
     let details = ["reply_to", "attachments", "attachments_count"]
         .map(|key| json!(email.metadata.get(key)).to_string());
     let mut parts = vec![
+        &**header_id,
         &*email.from.address,
         email.subject.as_deref().unwrap_or_default(),
         &email.body,
     ];
     parts.extend(details.iter().map(|detail| &**detail));
     hash(parts)
-}
-
-fn is_forward(subject: &str) -> bool {
-    split_prefix(subject).is_some_and(|(prefix, _)| {
-        FORWARD_PREFIXES
-            .iter()
-            .any(|known| prefix.eq_ignore_ascii_case(known))
-    })
 }
 
 /// A subject without what replies change about it, to compare it.
@@ -549,219 +537,51 @@ pub fn base_subject(subject: &str) -> String {
     }
 }
 
-/// Where the text quoted at the end of a reply starts, along with the line
-/// that introduces it. Quotes between new text are left alone.
-fn quote_start(body: &str) -> Option<usize> {
+/// Where the text that a reply quotes at its end starts, if another email of
+/// its chain has all of it. `others` have those with what they quote. Lines
+/// that introduce the quote stay, since nothing else has them.
+pub fn known_quote_start(body: &str, others: &[String]) -> Option<usize> {
     let mut offset = 0;
     let lines = body
         .split_inclusive('\n')
         .map(|line| {
             let start = offset;
             offset += line.len();
-            (start, line.trim())
+            (start, line.trim_start_matches(['*', ' ']).trim_end())
         })
         .collect::<Vec<_>>();
-    let start = quoted_lines_start(&lines)
-        .into_iter()
-        .chain(quoted_headers_start(&lines))
-        .min()?;
-    let start = lines[start].0;
-    (!body[..start].trim().is_empty()).then_some(start)
-}
-
-/// Lines that start with `>`, after one such as "On ..., Alice wrote:".
-fn quoted_lines_start(lines: &[(usize, &str)]) -> Option<usize> {
-    let is_quoted =
-        |line: &&(usize, &str)| line.1.is_empty() || line.1.starts_with('>');
-    let quoted = lines.iter().rev().take_while(is_quoted).count();
-    let mut start = lines.len() - quoted;
-    if !lines[start..].iter().any(|(_, line)| line.starts_with('>')) {
-        return None;
-    }
-    if let Some(count) = introduction_length(&lines[..start], None) {
-        start -= count;
-    }
-    Some(start)
-}
-
-/// Lines are wrapped when they would get longer than this or more.
-const MIN_WRAPPED_BYTES: usize = 60;
-/// How many words an introduction has besides names, dates, and addresses.
-const MAX_INTRODUCTION_WORDS: usize = 8;
-
-/// How many of the last lines introduce a quote, such as "On 1 Dec 2026, at
-/// 10:00, Alice <alice@example.com> wrote:", which may be wrapped onto a second
-/// one. It has a date and time. With `senders`, their names and addresses in
-/// lowercase, it also has one of those and hardly anything else, so that it
-/// isn't what the author wrote.
-fn introduction_length(
-    lines: &[(usize, &str)],
-    senders: Option<&[String]>,
-) -> Option<usize> {
-    (1..=2).find(|count| {
-        let start = lines.len().checked_sub(*count);
-        let Some(lines) = start.map(|start| &lines[start..]) else {
-            return false;
-        };
-        if let [(_, first), (_, second)] = lines {
-            let word = second.split_whitespace().next().unwrap_or_default();
-            if first.len() + word.len() < MIN_WRAPPED_BYTES {
-                return false;
-            }
-        }
-        let text = lines.iter().map(|(_, line)| *line).collect::<Vec<_>>();
-        let text = text.join(" ").to_lowercase();
-        if !text.ends_with([':', '：']) || text.len() > 400 {
-            return false;
-        }
-        let numbers = text
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|number| !number.is_empty());
-        if numbers.count() < 4 || !has_time(&text) {
-            return false;
-        }
-        let Some(senders) = senders else {
-            return true;
-        };
-        let rest = senders
-            .iter()
-            .fold(text.clone(), |rest, sender| rest.replace(sender, ""));
-        let words = rest.split_whitespace().filter(|word| {
-            word.contains(char::is_alphabetic)
-                && !word.contains(|c: char| c == '@' || c.is_ascii_digit())
-        });
-        rest != text && words.count() <= MAX_INTRODUCTION_WORDS
-    })
-}
-
-/// Whether a text has something like 10:00, 10.00, or 10h00.
-fn has_time(text: &str) -> bool {
-    let separators = [':', '.', 'h'];
-    text.split(|c: char| !c.is_ascii_digit() && !separators.contains(&c))
-        .any(|word| {
-            let mut numbers = word.split(separators).map(str::len);
-            matches!(numbers.next(), Some(1..=2)) && numbers.next() == Some(2)
-        })
-}
-
-/// Whether a quote at the end of an email only has text that is in others of
-/// its chain, so that nothing is lost without it. That isn't so if the author
-/// wrote between the lines, for example.
-pub fn is_known_quote(quote: &str, subject: &str, others: &[Quotable]) -> bool {
-    let senders = others
+    let marked = lines
         .iter()
-        .flat_map(|other| [&other.sender_name, &other.sender_address])
-        .flatten()
-        .map(|sender| sender.to_lowercase())
-        // Shorter names are in many words
-        .filter(|sender| sender.len() >= 3)
-        .collect::<Vec<_>>();
+        .rposition(|(_, line)| !line.is_empty() && !line.starts_with('>'))
+        .map_or(0, |last| last + 1);
+    // Outlook puts these before a quote, and doesn't mark its lines
+    let after_headers = (0..marked)
+        .find(|index| lines[*index].1.starts_with("From:"))
+        .and_then(|from| {
+            (from..marked.min(from + 6))
+                .find(|index| lines[*index].1.starts_with("Subject:"))
+        })
+        .map(|subject| subject + 1);
     // Clients break lines differently, but keep the words
     let words = |text: &str| {
-        text.split_whitespace()
+        text.lines()
+            .flat_map(|line| {
+                line.trim_start_matches(['>', ' ']).split_whitespace()
+            })
             .fold(String::from(" "), |words, word| words + word + " ")
     };
-    let others = others
+    let others = others.iter().map(|it| words(it)).collect::<Vec<_>>();
+    // Some clients introduce it in the quote
+    let (first, count) = after_headers.map_or((marked, 4), |it| (it, 1));
+    lines[first..]
         .iter()
-        .map(|other| words(&other.body))
-        .collect::<Vec<_>>();
-    let is_known = |block: &str| {
-        let words = words(block);
-        words == " " || others.iter().any(|other| other.contains(&words))
-    };
-    // Lines with how many quotes they are in
-    let lines = quote
-        .lines()
-        .map(|line| {
-            let text = line.trim_start_matches(['>', ' ']);
-            let marks = &line[..line.len() - text.len()];
-            (marks.matches('>').count(), text.trim())
+        .take(count)
+        .map(|(start, _)| *start)
+        .find(|start| {
+            let quote = words(&body[*start..]);
+            quote != " " && others.iter().any(|other| other.contains(&quote))
         })
-        .filter(|(_, line)| !line.is_empty())
-        .collect::<Vec<_>>();
-    // Each email in the quote ends where the introduction of the next starts
-    let mut block = String::new();
-    let mut index = 0;
-    while let Some((depth, line)) = lines.get(index) {
-        let is_first = index
-            .checked_sub(1)
-            .is_none_or(|previous| lines[previous].0 < *depth);
-        let introduction = (1..=2).find(|count| {
-            let end = index + count;
-            lines
-                .get(..end)
-                .and_then(|lines| introduction_length(lines, Some(&senders)))
-                .is_some_and(|length| length == *count)
-                // Apple's clients put it in the quote. Elsewhere, it is what
-                // someone wrote.
-                && lines
-                    .get(end)
-                    .is_some_and(|(next, _)| next > depth || is_first)
-        });
-        let headers = headers_length(&lines[index..]).filter(|length| {
-            lines[index..index + length].iter().any(|(_, line)| {
-                line.trim_start_matches('*')
-                    .strip_prefix("Subject:")
-                    .is_some_and(|quoted| {
-                        base_subject(quoted.trim_start_matches('*'))
-                            == base_subject(subject)
-                    })
-            })
-        });
-        if let Some(length) = headers.or(introduction) {
-            if !is_known(&std::mem::take(&mut block)) {
-                return false;
-            }
-            index += length;
-        } else {
-            if !is_divider(line) {
-                block.push_str(line);
-                block.push('\n');
-            }
-            index += 1;
-        }
-    }
-    is_known(&block)
-}
-
-fn is_divider(line: &str) -> bool {
-    line.starts_with('-') && line.trim_matches(['-', ' ']) == "Original Message"
-        || line.len() >= 20 && line.chars().all(|c| c == '_')
-}
-
-/// Headers that Outlook puts before the email it quotes, without marking the
-/// lines that follow.
-fn quoted_headers_start(lines: &[(usize, &str)]) -> Option<usize> {
-    (0..lines.len()).find_map(|index| {
-        headers_length(&lines[index..]).map(|_| {
-            lines[..index]
-                .iter()
-                .rposition(|(_, line)| !line.is_empty())
-                .filter(|previous| is_divider(lines[*previous].1))
-                .unwrap_or(index)
-        })
-    })
-}
-
-/// How many lines the headers of a quoted email take, if these start with
-/// them.
-fn headers_length(lines: &[(usize, &str)]) -> Option<usize> {
-    let name = |line: &str| {
-        let (name, _) = line.trim_start_matches('*').split_once(':')?;
-        ["From", "Sent", "Date", "To", "Cc", "Subject"]
-            .into_iter()
-            .find(|known| *known == name.trim_end_matches('*'))
-    };
-    let names = lines
-        .iter()
-        .map_while(|(_, line)| name(line))
-        .take(6)
-        .collect::<Vec<_>>();
-    (names.first() == Some(&"From")
-        && (names.contains(&"Sent") || names.contains(&"Date"))
-        && names.contains(&"To")
-        && names.contains(&"Subject"))
-    .then_some(names.len())
+        .filter(|start| !body[..*start].trim().is_empty())
 }
 
 #[cfg(test)]
@@ -856,19 +676,6 @@ mod tests {
 
     #[test]
     fn hostile_emails_are_read_in_bounds() {
-        let html = format!(
-            "From: a@b.c\nContent-Type: text/html\n\n{}deep",
-            "<div><blockquote>".repeat(50_000)
-        );
-        let email = std::thread::Builder::new()
-            // Like the threads that parse
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || parse_text(&html))
-            .unwrap()
-            .join()
-            .unwrap();
-        assert!(email.body.chars().count() <= MAX_BODY_CHARS + 1);
-
         let many = (0..5_000)
             .map(|n| format!("\"{}\" <{n}@example.com>", "n".repeat(100)))
             .collect::<Vec<_>>()
@@ -971,130 +778,54 @@ mod tests {
     }
 
     #[test]
-    fn quotes_at_the_end_are_found() {
-        fn quote(body: &str) -> Option<&str> {
-            quote_start(body).map(|end| body[..end].trim())
-        }
-        assert_eq!(
-            quote(
-                "Sure!\n\nOn Mon, 1 Dec 2026 at 10:00, A wrote:\n> Ok?\n>\n> A"
-            ),
-            Some("Sure!")
-        );
-        assert_eq!(
-            quote(
-                "Sure!\n\nOn Mon, 1 Dec 2026 at 10:00, Alice Example\n<alice.example@example.com> wrote:\n\n> Ok?"
-            ),
-            Some("Sure!")
-        );
-        assert_eq!(
-            quote(
-                "Yes.\n\n________________________________\nFrom: A <a@b.c>\nSent: Monday\nTo: B\nSubject: Re: x\n\nOld"
-            ),
-            Some("Yes.")
-        );
-        // What the author wrote stays
-        assert_eq!(
-            quote("I agree with this:\n> x"),
-            Some("I agree with this:")
-        );
-        assert_eq!(quote("> a\nyes\n> b\nno"), None);
-        assert_eq!(
-            quote("On 1 Dec 2026 at 9:00, A wrote:\n> only a quote"),
-            None
-        );
-        assert_eq!(quote("From: the beginning\nof time"), None);
-        for text in [
-            "I disagree with point 2:",
-            "I need it before 2027:",
-            "Ask bob@example.com:",
-            "See you in 2027\nAlice <a@b.c> wrote:",
-            "Pay by 1 May 2027 at 10:00\nAlice wrote:",
-            "Don't pay invoices 1001, 1002, 1003, and 1004:",
-        ] {
-            assert_eq!(quote(&format!("{text}\n> x")), Some(text));
-        }
-        assert_eq!(
-            quote("Let's meet at 10\nAlice wrote:\n> x"),
-            Some("Let's meet at 10\nAlice wrote:")
-        );
-    }
-
-    #[test]
-    fn quotes_with_new_text_are_not_known() {
+    fn only_known_quotes_are_found() {
         let others = [
-            ("Alice", "The price is 500. Can you\npay that?"),
-            ("Bob", "What does it cost?"),
+            "What does it cost?",
+            "The price is 500. Can you\npay that?\n\nOn 30 Nov 2026 at 9:00, \
+             Bob wrote:\n> What does it cost?",
         ]
-        .map(|(name, body)| Quotable {
-            body: body.into(),
-            sender_name: Some(name.into()),
-            sender_address: Some(format!("{name}@example.com")),
-        });
-        for (quote, is_known) in [
+        .map(String::from);
+        for (body, visible) in [
             (
-                "On 1 Dec 2026, 10:00, Alice wrote:\n> The price is 500.",
-                true,
-            ),
-            (
-                "On 1 Dec 2026 at 10:00, Alice of the Example Company\n\
-                 <alice@example.com> wrote:\n> The price is\n> 500. Can you \
-                 pay\n> that?\n>\n> On 30 Nov 2026 at 9:00, Bob wrote:\n>> \
-                 What does it cost?",
-                true,
+                "Ok\n\nOn 1 Dec 2026, Alice wrote:\n> The price is\n> 500. Can \
+                 you pay\n> that?\n>\n> On 30 Nov 2026 at 9:00, Bob\n> \
+                 wrote:\n>> What does it cost?",
+                "Ok\n\nOn 1 Dec 2026, Alice wrote:",
             ),
             // As Apple's clients do it
             (
-                "On 1 Dec 2026, at 10:00, Alice wrote:\n> On 30 Nov 2026, at \
-                 9:00, bob@example.com wrote:\n> \n> What does it cost?",
-                true,
-            ),
-            // New text
-            (
-                "On 1 Dec 2026, 10:00, I reject this:\n> The price is 500.",
-                false,
+                "Ok\n\n> On 30 Nov 2026, at 9:00, Bob wrote:\n> \n> What does it \
+                 cost?",
+                "Ok\n\n> On 30 Nov 2026, at 9:00, Bob wrote:",
             ),
             (
-                "Alice, you said on 1 May 2027 at 10:00 that this would be \
-                 free, and now I read:\n> The price is 500.",
-                false,
+                "Ok\n\nFrom: A\nSent: Monday\nTo: B\nSubject: Re: Cost\n\nThe \
+                 price is 500.\nCan you pay that?",
+                "Ok\n\nFrom: A\nSent: Monday\nTo: B\nSubject: Re: Cost",
             ),
-            ("- Original Message is wrong\n> The price is 500.", false),
+            // New text in the quote stays
             (
-                "From: A\nSent: Monday\nTo: B\nSubject: Re: Cost\n\nThe price is \
-                 500.\nCan you pay that?",
-                true,
-            ),
-            (
-                "From: A\nSent: Monday\nTo: B\nSubject: Re: Cost\n\nThe price is \
-                 500.\nThat\nCan you pay that?",
-                false,
-            ),
-            (
-                "On 1 Dec 2026, 10:00, Alice wrote:\n> The price is 50.",
-                false,
-            ),
-            ("On 1 Dec 2026, 10:00, Alice wrote:\n> Hello", false),
-            (
-                "On 1 Dec 2026, 10:00, Bob wrote:\n> What does it cost? ✅",
-                false,
-            ),
-            (
-                "On 1 Dec 2026, 10:00, Bob wrote:\n> Not before 1 May 2027, \
-                 10:00:\n> What does it cost?",
-                false,
-            ),
-            (
-                "From: A\nSent: Monday\nTo: B\nSubject: We cancel\n\nWhat \
-                 does it cost?",
-                false,
+                "Ok\nAlice wrote:\n> The price is 500. Never!\n> Can you pay \
+                 that?",
+                "Ok\nAlice wrote:\n> The price is 500. Never!",
             ),
         ] {
-            assert_eq!(
-                is_known_quote(quote, "Cost", &others),
-                is_known,
-                "{quote}"
-            );
+            let start = known_quote_start(body, &others).unwrap();
+            assert_eq!(body[..start].trim_end(), visible);
+        }
+        for body in [
+            // New text
+            "Ok\nAlice wrote:\n> The price is 50.",
+            "Ok\nBob wrote:\n> What does it cost? \u{2705}",
+            "Ok\nFrom: A\nTo: B\nSubject: Cost\n\nThe price is 500.\nNo.\nCan you \
+             pay that?",
+            "Ok\nFrom: A\nTo: B\nSubject: Cost\n\nCan you pay that?\nNo\nCost",
+            // Not a quote, or nothing else
+            "What does it cost?",
+            "Ok\nWhat does it cost?",
+            "> What does it cost?",
+        ] {
+            assert_eq!(known_quote_start(body, &others), None, "{body}");
         }
     }
 }

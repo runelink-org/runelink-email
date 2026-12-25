@@ -56,12 +56,6 @@ impl ImapError {
     pub fn is_refusal(&self) -> bool {
         matches!(self, Self::Imap(Error::No(_) | Error::Bad(_)))
     }
-
-    /// Whether the server answered with something that can't be read, which
-    /// trying again won't change.
-    pub fn is_unreadable(&self) -> bool {
-        matches!(self, Self::Imap(error) if is_unreadable(error))
-    }
 }
 
 fn is_unreadable(error: &Error) -> bool {

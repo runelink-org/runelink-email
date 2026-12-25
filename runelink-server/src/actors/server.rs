@@ -101,11 +101,7 @@ pub(super) enum ServerOp {
         thread_id: ServerThreadId,
         update: ServerThreadUpdate,
     },
-    DeleteThread {
-        thread_id: ServerThreadId,
-        /// Refuse if someone wrote in it.
-        only_empty: bool,
-    },
+    DeleteThread(ServerThreadId),
 }
 
 #[derive(Debug)]
@@ -536,15 +532,7 @@ async fn apply(
             .with_change(archive))
         }
 
-        ServerOp::DeleteThread {
-            thread_id,
-            only_empty,
-        } => {
-            if only_empty
-                && !queries::threads::is_empty(&mut *conn, thread_id).await?
-            {
-                return Err(ApiError::Conflict("It has messages".into()));
-            }
+        ServerOp::DeleteThread(thread_id) => {
             // A post's starter message goes with its thread
             let post =
                 queries::threads::get_post_starter(&mut *conn, thread_id)

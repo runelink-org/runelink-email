@@ -42,8 +42,11 @@ const SENT_DELAY: time::Duration = time::Duration::minutes(3);
 const QUOTABLE_EMAILS: i64 = 50;
 
 impl Syncer {
-    pub(super) async fn post(&self, folders: &[Folder]) -> EmailResult<()> {
-        self.record_interrupted().await?;
+    pub(super) async fn post(
+        &self,
+        folders: &[Folder],
+        synced_at: OffsetDateTime,
+    ) -> EmailResult<()> {
         let sent_folders = names_of(folders, FolderKind::Sent);
         let mut after: Option<(OffsetDateTime, Uuid)> = None;
         loop {
@@ -63,60 +66,18 @@ impl Syncer {
                 let id = email.id;
                 // One that can't be posted doesn't hold up the others, and
                 // is tried again the next time
-                if let Err(error) = self.post_email(email, &sent_folders).await
-                {
+                if let Err(error) = self.post_email(email).await {
                     log::error!("Failed to post email {id}: {error}");
-                    // It may only be missing from the records
-                    self.record_interrupted().await?;
                 }
             }
         }
-        self.delete_missing().await?;
+        self.delete_missing(synced_at).await?;
         self.update_threads(folders).await?;
         Ok(())
     }
 
-    /// Record emails that were posted before this was interrupted, so that
-    /// others of their chains go to the same post.
-    async fn record_interrupted(&self) -> ApiResult<()> {
-        let pool = &*self.state.db_pool;
-        let address = &self.mailbox.address;
-        for posted in queries::email::get_interrupted(pool, address).await? {
-            let Json(email) = &posted.email;
-            let mut tx = pool.begin().await?;
-            let chain_id = match posted.chain_id {
-                Some(chain_id) => chain_id,
-                None => {
-                    let subject = email.subject.as_deref().unwrap_or_default();
-                    queries::email::insert_chain(
-                        &mut *tx,
-                        address,
-                        &parse::base_subject(subject),
-                        posted.thread_id,
-                        None,
-                    )
-                    .await?
-                }
-            };
-            queries::email::update_posted(
-                &mut tx,
-                posted.id,
-                chain_id,
-                Some(posted.message_id),
-                &email.header_ids(),
-            )
-            .await?;
-            tx.commit().await?;
-        }
-        Ok(())
-    }
-
     /// Post an email as a message of its chain's post, or as a new post.
-    async fn post_email(
-        &self,
-        pending: PendingEmail,
-        sent_folders: &[String],
-    ) -> ApiResult<()> {
+    async fn post_email(&self, pending: PendingEmail) -> ApiResult<()> {
         let PendingEmail {
             id,
             received_at,
@@ -125,25 +86,11 @@ impl Syncer {
         } = pending;
         let pool = &*self.state.db_pool;
         let mailbox = &self.mailbox;
-        if let Some(chain_id) =
-            queries::email::find_first_arrival(pool, &mailbox.address, &email)
-                .await?
-        {
-            let mut conn = pool.acquire().await?;
-            return queries::email::update_posted(
-                &mut conn,
-                id,
-                chain_id,
-                None,
-                &[],
-            )
-            .await;
-        }
         // Its copy among the sent emails may be saved after others arrive
         if !sent
             && email.from.address == mailbox.address
             && (OffsetDateTime::now_utc() - received_at < SENT_DELAY
-                || self.may_miss_emails(Some(sent_folders)))
+                || self.may_miss_emails())
         {
             return Ok(());
         }
@@ -161,12 +108,10 @@ impl Syncer {
                 .await?;
         let base_subject =
             parse::base_subject(email.subject.as_deref().unwrap_or_default());
-        let same_subject = chains
+        let Some(chain) = chains
             .iter()
-            .filter(|chain| chain.base_subject == base_subject)
-            .collect::<Vec<_>>();
-
-        let Some(chain) = same_subject.first() else {
+            .find(|chain| chain.base_subject == base_subject)
+        else {
             let created = self
                 .state
                 .actors
@@ -188,7 +133,6 @@ impl Syncer {
                             author.clone(),
                             email,
                             None,
-                            false,
                         )),
                     },
                     author,
@@ -212,7 +156,8 @@ impl Syncer {
                 &mut tx,
                 id,
                 chain_id,
-                Some(message.id),
+                message.id,
+                None,
                 &header_ids,
             )
             .await?;
@@ -230,25 +175,15 @@ impl Syncer {
             // The starter message is in the forum's text channel
             .filter(|(_, channel)| *channel == chain.text_channel_id)
             .map(|(message_id, _)| message_id);
-        let quote = email.quote_start.and_then(|start| email.body.get(start..));
-        let is_quote_known = match quote {
-            Some(quote) => {
-                let others = queries::email::get_quotable(
-                    pool,
-                    chain.id,
-                    QUOTABLE_EMAILS,
-                )
-                .await?;
-                parse::is_known_quote(
-                    quote,
-                    email.subject.as_deref().unwrap_or_default(),
-                    &others,
-                )
-            }
-            None => false,
-        };
-        let message = new_message(id, author, email, reply_to, is_quote_known);
-        let message_id = self
+        let others =
+            queries::email::get_texts(pool, chain.id, QUOTABLE_EMAILS).await?;
+        let hidden_quote = parse::known_quote_start(&email.body, &others)
+            .map(|start| email.body.split_off(start));
+        if hidden_quote.is_some() {
+            email.metadata.insert("quote_hidden".into(), json!(true));
+        }
+        let message = new_message(id, author, email, reply_to);
+        let sent = self
             .state
             .actors
             .import_message(
@@ -257,23 +192,20 @@ impl Syncer {
                 Some(received_at),
                 Authorization::host(),
             )
-            .await?
-            .id;
+            .await;
+        let message_id = match sent {
+            Ok(message) => message.id,
+            // Posted before this was interrupted
+            Err(ApiError::DuplicateMessage(message)) => message.id,
+            Err(error) => return Err(error),
+        };
         let mut tx = pool.begin().await?;
-        queries::email::relate_chains(
-            &mut *tx,
-            &same_subject
-                .iter()
-                .map(|chain| chain.id)
-                .collect::<Vec<_>>(),
-            chain.id,
-        )
-        .await?;
         queries::email::update_posted(
             &mut tx,
             id,
             chain.id,
-            Some(message_id),
+            message_id,
+            hidden_quote.as_deref(),
             &header_ids,
         )
         .await?;
@@ -285,11 +217,7 @@ impl Syncer {
     async fn sender(&self, from: &Address) -> ApiResult<UserRef> {
         let pool = &*self.state.db_pool;
         let mailbox = &self.mailbox.address;
-        // The empty address is the mailbox's own
-        let address = match &*from.address {
-            "" => "(unknown)",
-            address => address,
-        };
+        let address = &*from.address;
         let Some(known) =
             queries::email::find_sender(pool, mailbox, address).await?
         else {
@@ -362,14 +290,10 @@ impl Syncer {
 
     /// Delete the messages of emails that were deleted, and the posts that
     /// nothing is left of.
-    async fn delete_missing(&self) -> ApiResult<()> {
+    async fn delete_missing(&self, synced_at: OffsetDateTime) -> ApiResult<()> {
         let pool = &*self.state.db_pool;
         let address = &self.mailbox.address;
-        // Posting may take long, so this goes by when the folders were read
-        let Some(synced_at) = self.synced_at else {
-            return Ok(());
-        };
-        if self.may_miss_emails(None) {
+        if self.may_miss_emails() {
             return Ok(());
         }
         let missing_since = synced_at - MISSING_FOR;
@@ -377,44 +301,30 @@ impl Syncer {
             queries::email::get_deleted(pool, address, missing_since).await?
         {
             let id = email.id;
-            if let Err(error) = self.delete_email(email, missing_since).await {
+            if let Err(error) = self.delete_email(email).await {
                 log::error!("Failed to delete email {id}: {error}");
             }
         }
         for (chain_id, thread_id) in
             queries::email::get_empty_chains(pool, address).await?
         {
-            // Posts that members wrote notes in stay
-            if let Some(thread_id) = thread_id
-                && !self
-                    .state
+            if let Some(thread_id) = thread_id {
+                self.state
                     .actors
-                    .delete_empty_thread(self.mailbox.server_id, thread_id)
-                    .await?
-            {
-                continue;
+                    .delete_thread(
+                        self.mailbox.server_id,
+                        thread_id,
+                        Authorization::host(),
+                    )
+                    .await?;
             }
             queries::email::delete_chain(pool, chain_id).await?;
         }
         Ok(())
     }
 
-    /// Delete an email and its message, unless that stands for another.
-    async fn delete_email(
-        &self,
-        email: DeletedEmail,
-        missing_since: OffsetDateTime,
-    ) -> ApiResult<()> {
-        let pool = &*self.state.db_pool;
-        let mut tx = pool.begin().await?;
-        if queries::email::give_message(&mut *tx, email.id, missing_since)
-            .await?
-        {
-            queries::email::delete_email(&mut *tx, email.id).await?;
-            tx.commit().await?;
-            return Ok(());
-        }
-        drop(tx);
+    /// Delete an email and its message.
+    async fn delete_email(&self, email: DeletedEmail) -> ApiResult<()> {
         if let Some((message_id, text_channel_id)) = email.message {
             self.state
                 .actors
@@ -425,7 +335,7 @@ impl Syncer {
                 )
                 .await?;
         }
-        queries::email::delete_email(pool, email.id).await
+        queries::email::delete_email(&*self.state.db_pool, email.id).await
     }
 
     /// Close the posts of chains that aren't in the inbox and open the others,
@@ -495,32 +405,22 @@ impl Syncer {
     }
 }
 
-/// The message to post for an email. It leaves out the text that the email
-/// quotes at its end if that `is_quote_known`.
+/// The message to post for an email.
 fn new_message(
     id: Uuid,
     author: UserRef,
     email: Email,
     reply_to: Option<MessageId>,
-    is_quote_known: bool,
 ) -> NewMessage {
-    let mut body = email.body;
-    let mut details = email.metadata;
-    if is_quote_known
-        && let Some(start) = email.quote_start
-        && body.is_char_boundary(start)
-    {
-        body.truncate(body[..start].trim_end().len());
-        details.insert("quote_hidden".into(), json!(true));
-    }
-    if body.is_empty() {
-        body.push_str("(no text)");
-    }
+    let body = match email.body.trim_end() {
+        "" => "(no text)",
+        body => body,
+    };
     let mut metadata = Metadata::new();
-    metadata.insert("email".into(), details.into());
+    metadata.insert("email".into(), email.metadata.into());
     NewMessage {
         author,
-        body,
+        body: body.into(),
         reply_to,
         metadata: Some(metadata),
         idempotency_key: Some(id.into()),

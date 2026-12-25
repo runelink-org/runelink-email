@@ -5,11 +5,11 @@ CREATE TABLE mailboxes (
     server_id UUID NOT NULL UNIQUE REFERENCES servers (id) ON DELETE CASCADE,
     forum_channel_id UUID NOT NULL
         REFERENCES server_channels (id) ON DELETE CASCADE,
+    -- The user that its sent emails are from
+    owner_name TEXT NOT NULL,
     -- Emails that arrived earlier are left alone. This stays the same as time
     -- passes, so an email that was synced never leaves the range.
-    synced_since DATE NOT NULL,
-    -- Where the UIDs of its emails are from
-    imap_account TEXT NOT NULL
+    synced_since DATE NOT NULL
 );
 
 -- Users that stand for the addresses that emails came from. Their names end
@@ -27,7 +27,8 @@ CREATE TABLE email_senders (
 CREATE TABLE email_folders (
     mailbox TEXT NOT NULL REFERENCES mailboxes (address) ON DELETE CASCADE,
     name TEXT NOT NULL,
-    uid_validity BIGINT NOT NULL,
+    -- Along with the IMAP account, since another has other UIDs
+    uid_validity TEXT NOT NULL,
     PRIMARY KEY (mailbox, name)
 );
 
@@ -60,21 +61,22 @@ CREATE TABLE emails (
     -- Also the idempotency key of the message
     id UUID PRIMARY KEY,
     mailbox TEXT NOT NULL REFERENCES mailboxes (address) ON DELETE CASCADE,
-    -- A hash that is the same for each copy of the email
+    -- A hash of the headers, to know a copy of the email without reading it
     fingerprint BYTEA NOT NULL,
     header_id TEXT,
-    -- A hash of who it is from and its text, to find an email that arrived
-    -- twice, such as directly and through a list
+    -- A hash of the text and ID, which is also the same if it arrived twice
     text_hash BYTEA NOT NULL,
     received_at TIMESTAMPTZ NOT NULL,
     -- What to post, until it is
     content JSONB,
     chain_id UUID REFERENCES email_chains (id) ON DELETE CASCADE,
-    -- Null for one that arrived twice, except the first
     message_id UUID REFERENCES messages (id) ON DELETE SET NULL,
+    -- What it quotes that isn't in the message, since others in the chain have it
+    hidden_quote TEXT,
     -- When no folder had a copy of it any more. It may be moving to another.
     missing_since TIMESTAMPTZ,
-    UNIQUE (mailbox, fingerprint)
+    UNIQUE (mailbox, fingerprint),
+    UNIQUE (mailbox, text_hash)
 );
 
 CREATE INDEX idx_emails_chain_id ON emails (chain_id);
