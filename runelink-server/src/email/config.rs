@@ -23,13 +23,19 @@ pub struct MailboxConfig {
     /// names aren't English.
     #[serde(default)]
     pub folders: FolderNames,
+    /// Which of the users can send emails. What others send becomes a draft.
+    #[serde(default)]
+    pub senders: Vec<String>,
     pub imap: ImapConfig,
+    pub smtp: Option<SmtpConfig>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FolderNames {
     pub sent: Option<String>,
+    pub drafts: Option<String>,
+    pub archive: Option<String>,
     /// Not synced, and neither are the folders in them.
     pub excluded: Vec<String>,
 }
@@ -54,6 +60,27 @@ pub struct ImapConfig {
 
 fn default_imap_port() -> u16 {
     993
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpConfig {
+    pub host: String,
+    /// TLS starts at once on port 465, and with `STARTTLS` on others.
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    /// The same as for IMAP by default.
+    pub username: Option<String>,
+    pub password_file: Option<PathBuf>,
+    /// The name that emails are from, along with the address.
+    pub name: Option<String>,
+    /// Connect without TLS, which only works for this machine.
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+fn default_smtp_port() -> u16 {
+    465
 }
 
 impl MailboxConfig {
@@ -84,7 +111,23 @@ impl MailboxConfig {
         {
             return invalid("authserv_id must be a name");
         }
-        if self.imap.insecure && !is_this_machine(&self.imap.host) {
+        let users = self.user_refs();
+        if let Some(sender) = self.senders.iter().find(|sender| {
+            parse_user(sender).is_none_or(|sender| !users.contains(&sender))
+        }) {
+            return invalid(&format!("sender `{sender}` isn't in users"));
+        }
+        if !self.senders.is_empty() && self.smtp.is_none() {
+            return invalid("senders need smtp to be set");
+        }
+        let is_insecure =
+            |insecure: bool, host: &str| insecure && !is_this_machine(host);
+        if is_insecure(self.imap.insecure, &self.imap.host)
+            || self
+                .smtp
+                .as_ref()
+                .is_some_and(|smtp| is_insecure(smtp.insecure, &smtp.host))
+        {
             return invalid("insecure only works for this machine");
         }
         Ok(self)
@@ -95,6 +138,12 @@ impl MailboxConfig {
             .iter()
             .filter_map(|user| parse_user(user))
             .collect()
+    }
+
+    pub fn can_send(&self, user: &UserRef) -> bool {
+        self.senders
+            .iter()
+            .any(|sender| parse_user(sender).as_ref() == Some(user))
     }
 }
 

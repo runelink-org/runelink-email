@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT m.id FROM server_threads t\n        JOIN messages m\n            ON m.text_channel_id = t.text_channel_id\n            OR m.id = t.starter_message_id\n        WHERE t.id = $1;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a80be1df135a856a319db3f41f8589893264ca1d4eaf00eaaece601230c2be00"
+}

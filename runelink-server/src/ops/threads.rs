@@ -2,7 +2,7 @@
 //! in its text channel, which the member's home host keeps.
 
 use runelink_types::{
-    channel::{ServerChannelRef, TextChannelOwner},
+    channel::{ServerChannelId, ServerChannelRef, TextChannelOwner},
     read_position::{MessagePosition, OwnedReadPosition, ReadPosition},
     server::ServerRef,
     thread::{
@@ -470,9 +470,16 @@ pub mod auth {
         use super::*;
         use runelink_types::server::ServerId;
 
-        /// Posts are chains of emails, so only syncing starts them.
-        pub fn create() -> Req {
-            Req::Never
+        /// Members start posts by sending an email.
+        pub async fn create(
+            state: &AppState,
+            channel_id: ServerChannelId,
+            new_thread: &NewServerThread,
+        ) -> ApiResult<Req> {
+            crate::email::send::check_new_post(new_thread)?;
+            let server_ref =
+                channels::auth::local_server_ref(state, channel_id).await?;
+            Ok(Req::ServerMember(server_ref).federated_only())
         }
 
         pub fn get_by_server(state: &AppState, server_id: ServerId) -> Req {
@@ -488,12 +495,19 @@ pub mod auth {
             Ok(Req::ServerMember(server_ref).federated_only())
         }
 
+        /// Members close and reopen posts, as they could in the mailbox.
         pub async fn update(
             state: &AppState,
             thread_id: ServerThreadId,
+            update: &ServerThreadUpdate,
         ) -> ApiResult<Req> {
             let (server_ref, access) = access(state, thread_id).await?;
-            Ok(update_base(server_ref, access.creator).federated_only())
+            let base = if update.title.is_none() && update.metadata.is_none() {
+                Req::ServerMember(server_ref)
+            } else {
+                update_base(server_ref, access.creator)
+            };
+            Ok(base.federated_only())
         }
 
         pub async fn delete(

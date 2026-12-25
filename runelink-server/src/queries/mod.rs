@@ -6,6 +6,7 @@ pub mod invites;
 pub mod logins;
 pub mod memberships;
 pub mod messages;
+pub mod outgoing_emails;
 pub mod read_positions;
 pub mod servers;
 pub mod threads;

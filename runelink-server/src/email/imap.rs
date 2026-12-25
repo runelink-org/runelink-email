@@ -1,4 +1,4 @@
-//! Reading a mailbox over IMAP. Folders are only opened read-only.
+//! Reading and changing a mailbox over IMAP.
 
 use std::{collections::HashSet, fmt::Debug, sync::Arc, time::Duration};
 
@@ -80,6 +80,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Debug> Stream for T {}
 pub enum FolderKind {
     Inbox,
     Sent,
+    Drafts,
+    Archive,
     /// Has every email, along with the folders it is in.
     All,
     Other,
@@ -175,7 +177,7 @@ impl Connection {
         })
     }
 
-    /// The folders to sync, without drafts, spam, and trash.
+    /// The folders, without spam and trash.
     pub async fn folders(
         &mut self,
         names: &FolderNames,
@@ -204,11 +206,15 @@ impl Connection {
                     FolderKind::Excluded
                 } else if names.sent.as_ref() == Some(&title) {
                     FolderKind::Sent
+                } else if names.drafts.as_ref() == Some(&title) {
+                    FolderKind::Drafts
+                } else if names.archive.as_ref() == Some(&title) {
+                    FolderKind::Archive
                 } else {
                     folder_kind(&title, delimiter, &list.name_attributes)
                 };
-                if let (FolderKind::Excluded, Some(delimiter)) =
-                    (kind, delimiter)
+                if let FolderKind::Drafts | FolderKind::Excluded = kind
+                    && let Some(delimiter) = delimiter
                 {
                     excluded.push(format!("{name}{delimiter}"));
                 }
@@ -216,7 +222,13 @@ impl Connection {
             })
             .await?;
         if !std::mem::replace(&mut self.has_checked_names, true) {
-            for name in names.excluded.iter().chain(&names.sent) {
+            let names = names
+                .excluded
+                .iter()
+                .chain(&names.sent)
+                .chain(&names.drafts)
+                .chain(&names.archive);
+            for name in names {
                 if !folders.iter().any(|folder| folder.title == *name) {
                     log::warn!("The mailbox has no folder `{name}`");
                 }
@@ -236,6 +248,18 @@ impl Connection {
         &mut self,
         timeout: Duration,
         command: String,
+        read: impl FnMut(&Response) -> Option<T>,
+    ) -> ImapResult<Vec<T>> {
+        self.run_with(timeout, command, None, read).await
+    }
+
+    /// Run a command that may end with the size of a text, which is sent once
+    /// the server asks for it.
+    async fn run_with<T>(
+        &mut self,
+        timeout: Duration,
+        command: String,
+        mut text: Option<&str>,
         mut read: impl FnMut(&Response) -> Option<T>,
     ) -> ImapResult<Vec<T>> {
         limited(timeout, async {
@@ -249,12 +273,20 @@ impl Connection {
                         status,
                         outcome,
                     } if *tag == id => {
-                        let reason = || format!("{:?}", outcome.information);
+                        let reason = || {
+                            let reason = outcome.information.as_deref();
+                            reason.unwrap_or("no reason given").to_string()
+                        };
                         return match status {
                             Status::Ok => Ok(found),
                             Status::No => Err(Error::No(reason())),
                             _ => Err(Error::Bad(reason())),
                         };
+                    }
+                    Response::Continue { .. } => {
+                        if let Some(text) = text.take() {
+                            self.session.run_command_untagged(text).await?;
+                        }
                     }
                     response => found.extend(read(response)),
                 }
@@ -264,16 +296,17 @@ impl Connection {
         .await
     }
 
-    /// Open a folder read-only, returning how many emails it has and what its
-    /// UIDs are valid for.
-    async fn examine(&mut self, folder: &Folder) -> ImapResult<(u32, u32)> {
-        if folder.name.contains(|c: char| c.is_control()) {
-            return Err(Error::No("its name can't be sent".into()).into());
-        }
-        let name = folder.name.replace('\\', "\\\\").replace('"', "\\\"");
+    /// Open a folder with `SELECT`, or `EXAMINE` to only read it, returning how
+    /// many emails it has and what its UIDs are valid for.
+    async fn open_with(
+        &mut self,
+        command: &str,
+        folder: &str,
+    ) -> ImapResult<(u32, u32)> {
+        let name = quoted(folder)?;
         let mut exists = None;
         let mut uid_validity = None;
-        self.run(TIMEOUT, format!("EXAMINE \"{name}\""), |response| {
+        self.run(TIMEOUT, format!("{command} {name}"), |response| {
             match response {
                 Response::MailboxData(MailboxDatum::Exists(count)) => {
                     exists = Some(*count);
@@ -301,7 +334,8 @@ impl Connection {
         folder: &Folder,
         since: Date,
     ) -> ImapResult<FolderState> {
-        let (exists, uid_validity) = self.examine(folder).await?;
+        let (exists, uid_validity) =
+            self.open_with("EXAMINE", &folder.name).await?;
         let since = since
             .format(format_description!(
                 "[day padding:none]-[month repr:short]-[year]"
@@ -380,6 +414,47 @@ impl Connection {
         Ok(emails.into_iter().next())
     }
 
+    /// Save an email in a folder, unless it already has one with the same ID.
+    pub async fn save(
+        &mut self,
+        folder: &str,
+        header_id: &str,
+        content: &str,
+        flags: &str,
+    ) -> ImapResult<()> {
+        let (exists, _) = self.open_with("EXAMINE", folder).await?;
+        let query = format!("HEADER Message-ID \"{header_id}\"");
+        if exists == 0 || self.search(&query).await?.is_empty() {
+            let size = content.len();
+            let command =
+                format!("APPEND {} {flags} {{{size}}}", quoted(folder)?);
+            self.run_with(TIMEOUT, command, Some(content), |_| None::<()>)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Open a folder to change it, returning what its UIDs are valid for.
+    pub async fn select(&mut self, folder: &str) -> ImapResult<u32> {
+        let (_, uid_validity) = self.open_with("SELECT", folder).await?;
+        Ok(uid_validity)
+    }
+
+    /// Move emails from the open folder to another, or copy them. Some servers
+    /// can move them without saying so, such as iCloud's.
+    pub async fn move_emails(
+        &mut self,
+        uids: &[u32],
+        to: &str,
+        keep: bool,
+    ) -> ImapResult<()> {
+        let command = if keep { "COPY" } else { "MOVE" };
+        let command =
+            format!("UID {command} {} {}", uid_set(uids), quoted(to)?);
+        self.run(TIMEOUT, command, |_| None::<()>).await?;
+        Ok(())
+    }
+
     /// Responses without what `read` needs are left out, since servers can
     /// also tell about other changes to emails in them.
     async fn fetch<T>(
@@ -408,7 +483,7 @@ impl Connection {
             tokio::time::sleep(timeout).await;
             return Ok((self, false));
         }
-        self.examine(folder).await?;
+        self.open_with("EXAMINE", &folder.name).await?;
         let mut idle = self.session.idle();
         limited(TIMEOUT, idle.init()).await?;
         let (response, _interrupt) = idle.wait_with_timeout(timeout);
@@ -451,6 +526,15 @@ async fn connect(config: &ImapConfig) -> ImapResult<Box<dyn Stream>> {
         .await
         .map_err(failed)?;
     Ok(Box::new(stream))
+}
+
+/// A folder's name as a part of a command.
+fn quoted(folder: &str) -> ImapResult<String> {
+    if folder.contains(|c: char| c.is_control()) {
+        return Err(Error::No("its name can't be sent".into()).into());
+    }
+    let name = folder.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{name}\""))
 }
 
 fn find<T>(
@@ -501,7 +585,8 @@ fn folder_kind(
         return FolderKind::Inbox;
     }
     let known = attributes.iter().find_map(|attribute| match attribute {
-        NameAttribute::Drafts | NameAttribute::Junk | NameAttribute::Trash => {
+        NameAttribute::Drafts => Some(FolderKind::Drafts),
+        NameAttribute::Junk | NameAttribute::Trash => {
             Some(FolderKind::Excluded)
         }
         NameAttribute::Flagged => Some(FolderKind::Unused),
@@ -512,7 +597,7 @@ fn folder_kind(
         }
         NameAttribute::Sent => Some(FolderKind::Sent),
         NameAttribute::All => Some(FolderKind::All),
-        NameAttribute::Archive => Some(FolderKind::Other),
+        NameAttribute::Archive => Some(FolderKind::Archive),
         _ => None,
     });
     let name = title.to_lowercase();
@@ -522,9 +607,11 @@ fn folder_kind(
         })
         .unwrap_or(&name);
     let kind = known.unwrap_or(match name {
-        "drafts" | "draft" | "trash" | "bin" | "deleted" | "deleted items"
-        | "deleted messages" | "junk" | "junk email" | "junk e-mail"
-        | "spam" | "bulk" | "bulk mail" => FolderKind::Excluded,
+        "trash" | "bin" | "deleted" | "deleted items" | "deleted messages"
+        | "junk" | "junk email" | "junk e-mail" | "spam" | "bulk"
+        | "bulk mail" => FolderKind::Excluded,
+        "drafts" | "draft" => FolderKind::Drafts,
+        "archive" | "archives" => FolderKind::Archive,
         "sent" | "sent items" | "sent messages" | "sent mail" => {
             FolderKind::Sent
         }
@@ -537,10 +624,11 @@ fn folder_kind(
         }
         _ => false,
     });
-    if cannot_open && kind != FolderKind::Excluded {
-        return FolderKind::Unused;
+    match kind {
+        _ if !cannot_open => kind,
+        FolderKind::Drafts | FolderKind::Excluded => FolderKind::Excluded,
+        _ => FolderKind::Unused,
     }
-    kind
 }
 
 /// Folder names are in a variant of UTF-7 (RFC 3501, section 5.1.3). Names
@@ -631,6 +719,8 @@ mod tests {
             ("INBOX.Trash", vec![no_select], Excluded),
             ("Papierkorb", vec![NameAttribute::Trash], Excluded),
             ("INBOX.Sent", vec![], Sent),
+            ("Entwürfe", vec![NameAttribute::Drafts], Drafts),
+            ("INBOX.Archive", vec![], Archive),
             ("Work.Drafts", vec![], Other),
         ] {
             assert_eq!(kind(title, &attributes), expected, "{title}");

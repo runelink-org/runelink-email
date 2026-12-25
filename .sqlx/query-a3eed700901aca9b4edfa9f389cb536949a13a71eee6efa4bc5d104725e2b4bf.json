@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outgoing_emails o\n        SET status = 'sending'\n        FROM messages m\n        JOIN server_threads t\n            ON t.text_channel_id = m.text_channel_id\n            OR t.starter_message_id = m.id\n        WHERE o.message_id = $1 AND o.created_at = $2 AND o.status = 'ready'\n            AND m.id = o.message_id AND m.deleted_at IS NULL\n            AND m.author_name IS NOT NULL;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a3eed700901aca9b4edfa9f389cb536949a13a71eee6efa4bc5d104725e2b4bf"
+}

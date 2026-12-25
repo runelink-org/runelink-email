@@ -35,9 +35,13 @@ users = ["you@runelink.example"]
 # name, or any name that ends with it, that emails already came with.
 # authserv_id = "mx.google.com"
 # What folders are for, if your provider doesn't say so and their names aren't
-# English. Excluded folders aren't synced, and neither are those in them. Use
-# full names, such as "INBOX.Papierkorb" if they are in another folder.
-# folders = { sent = "Gesendet", excluded = ["Entwürfe", "Papierkorb"] }
+# English. Excluded folders aren't synced, and neither are drafts or the folders
+# in either. Use full names, such as "INBOX.Papierkorb" if they are in another
+# folder.
+# folders = { sent = "Gesendet", drafts = "Entwürfe", archive = "Archiv", excluded = ["Papierkorb"] }
+# Which of the users can send emails. What others want to send is saved as a
+# draft.
+# senders = ["you@runelink.example"]
 
 [hosts.mailboxes.imap]
 host = "imap.example.com"
@@ -46,3 +50,14 @@ host = "imap.example.com"
 # username = "you@example.com"
 # A file with only the password, or an app password if your provider has them.
 password_file = "/home/your-user/.local/share/runelink/email-password"
+
+# To send emails
+# [hosts.mailboxes.smtp]
+# host = "smtp.example.com"
+# With TLS from the start on port 465, and STARTTLS on others.
+# port = 465
+# The same as for IMAP by default.
+# username = "you@example.com"
+# password_file = "/home/your-user/.local/share/runelink/email-password"
+# The name that emails are from, along with the address.
+# name = "Your Name"

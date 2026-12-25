@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outgoing_emails\n        SET status = $2, next_attempt_at = NOW() + make_interval(secs => $3),\n            content = CASE\n                WHEN $2 IN ('unknown', 'done', 'failed') THEN '' ELSE content\n            END\n        WHERE message_id = $1 AND created_at = $4\n            -- One that may have been sent is never sent again\n            AND ($2 <> 'ready' OR status IN ('ready', 'sending'));\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Float8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1d5284bf4885e2d167ddac0c448404b31dd6e945af4cf2473408527df9f5990b"
+}
