@@ -26,10 +26,10 @@ Treat all of it as untrusted: anyone can send an email with any text, including 
 
 You need Postgres, a host name of its own for this host or another port of one, and IMAP access to the mailbox. Gmail, iCloud, Yahoo, and Fastmail need an app password. Microsoft only allows OAuth, which isn't supported yet.
 
-1. Build it with `make build`, or `cargo build --release -p runelink-server`.
+1. Build it with `make build`, or `cargo build --release -p runelink-email-adapter`.
 2. Copy `runelink-server/config.example.toml` to `config.toml`, and set the host and the mailbox.
 3. Write the password to its file, and make both files readable only by you.
-4. Start it with `RUNELINK_CONFIG=config.toml runelink-server`. The first sync takes a few minutes, or about an hour for 50,000 emails.
+4. Start it with `RUNELINK_CONFIG=config.toml runelink-email-adapter`. The first sync takes a few minutes, or about an hour for 50,000 emails.
 5. Join the server with the command, or in the web client with the path, that the log has for each user.
 
 Changes to the config take effect when you restart it. Removing a mailbox from the config stops the sync, but leaves its server and members. Host names of private networks only work if your home host is on the same one, as in local development.
@@ -54,7 +54,7 @@ The rest of this document is about RuneLink itself.
 
 This is a Rust workspace (see `Cargo.toml`) with these crates:
 
-- `runelink-server`: Axum HTTP/Websocket server + Postgres persistence + federation management.
+- `runelink-server`: Axum HTTP/Websocket server + Postgres persistence + federation management. In this fork, its package and binary are called `runelink-email-adapter`, while the folder keeps its name so that upstream changes merge easily.
 - `runelink-cli`: the `rune` CLI client (a TUI is planned, but not the primary interface yet).
 - `runelink-client`: reusable Rust client library for talking to RuneLink hosts over HTTP and the client WebSocket (`runelink_client::ws`).
 - `runelink-types`: shared request/response and host types.

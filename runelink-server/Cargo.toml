@@ -1,5 +1,5 @@
 [package]
-name = "runelink-server"
+name = "runelink-email-adapter"
 version = "0.10.2"
 edition = "2024"
 repository.workspace = true

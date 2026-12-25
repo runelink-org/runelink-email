@@ -2700,21 +2700,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "runelink-perf"
-version = "0.0.0"
-dependencies = [
- "clap",
- "dotenvy",
- "futures-util",
- "runelink-client",
- "runelink-types",
- "sqlx",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "runelink-server"
+name = "runelink-email-adapter"
 version = "0.10.2"
 dependencies = [
  "argon2",
@@ -2748,6 +2734,20 @@ dependencies = [
  "unicode-properties",
  "uuid",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "runelink-perf"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "dotenvy",
+ "futures-util",
+ "runelink-client",
+ "runelink-types",
+ "sqlx",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
