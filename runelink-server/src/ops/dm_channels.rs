@@ -756,9 +756,10 @@ pub mod auth {
     pub mod federated {
         use super::*;
 
-        /// The DM channel is created for the delegated user.
+        /// Nobody on this host could read them, since its users stand for
+        /// email addresses.
         pub fn create() -> Req {
-            Req::Federation
+            Req::Never
         }
 
         pub fn get_by_id(dm_channel_ref: DmChannelRef) -> Req {
@@ -787,9 +788,9 @@ pub mod auth {
             delete_base(dm_channel_ref, user_ref).federated_only()
         }
 
-        /// Only the DM channel's owning host, which `cache` checks.
+        /// Refused for the same reason as creating them.
         pub fn cache() -> Req {
-            Req::Federation
+            Req::Never
         }
     }
 }

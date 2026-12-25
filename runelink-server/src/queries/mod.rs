@@ -1,6 +1,7 @@
 pub mod bans;
 pub mod channels;
 pub mod dm_channels;
+pub mod email;
 pub mod invites;
 pub mod logins;
 pub mod memberships;

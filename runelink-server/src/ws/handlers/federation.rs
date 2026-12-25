@@ -1271,14 +1271,11 @@ pub(super) async fn handle_federation_request(
             channel_id,
             new_thread,
         } => {
-            let requirement =
-                ops::threads::auth::federated::create(state, channel_id)
-                    .await?;
             let session = authorize_federation(
                 state,
                 conn_id,
                 delegated_user_ref,
-                requirement,
+                ops::threads::auth::federated::create(),
             )
             .await?;
             let created = ops::threads::create(

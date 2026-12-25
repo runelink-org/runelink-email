@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE emails e\n        SET missing_since = CASE WHEN found.copy THEN NULL ELSE $2::TIMESTAMPTZ END\n        FROM (\n            SELECT id, EXISTS (\n                SELECT 1 FROM email_copies c WHERE c.email_id = emails.id\n            ) AS copy\n            FROM emails\n            WHERE mailbox = $1\n        ) found\n        WHERE e.id = found.id AND found.copy = (e.missing_since IS NOT NULL);\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "01464d8f6b612a53426fd9e1fb980cf50c2b04f31c6b207ffbf87cea5b4f6f72"
+}

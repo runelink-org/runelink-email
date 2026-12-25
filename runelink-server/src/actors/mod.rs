@@ -65,6 +65,7 @@ use runelink_types::{
     ws::{ClientWsUpdate, FederationWsUpdate},
 };
 use sqlx::{PgConnection, Postgres, Transaction};
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, mpsc, oneshot};
 
 use crate::{
@@ -761,10 +762,28 @@ impl Actors {
         creator: UserRef,
         auth: Authorization,
     ) -> ApiResult<CreatedServerThread> {
+        self.import_thread(
+            server_id, channel_id, new_thread, creator, None, auth,
+        )
+        .await
+    }
+
+    /// Create a thread, whose starter message was sent at the time given, if
+    /// it is a post.
+    pub async fn import_thread(
+        &self,
+        server_id: ServerId,
+        channel_id: ServerChannelId,
+        new_thread: NewServerThread,
+        creator: UserRef,
+        sent_at: Option<OffsetDateTime>,
+        auth: Authorization,
+    ) -> ApiResult<CreatedServerThread> {
         let op = ServerOp::CreateThread {
             channel_id,
             new_thread: Box::new(new_thread),
             creator,
+            sent_at,
         };
         match self.server_op(server_id, op, auth).await? {
             ServerOutput::CreatedThread(created) => Ok(*created),
@@ -1031,8 +1050,21 @@ impl Actors {
         new_message: NewMessage,
         auth: Authorization,
     ) -> ApiResult<Message> {
+        self.import_message(text_channel_id, new_message, None, auth)
+            .await
+    }
+
+    /// Create a message that was sent at the time given. It gets a later one
+    /// if the channel has messages after that.
+    pub async fn import_message(
+        &self,
+        text_channel_id: TextChannelId,
+        new_message: NewMessage,
+        sent_at: Option<OffsetDateTime>,
+        auth: Authorization,
+    ) -> ApiResult<Message> {
         let mailbox = self.channel(text_channel_id).await?;
-        send(mailbox, ChannelOp::Create(new_message), auth).await
+        send(mailbox, ChannelOp::Create(new_message, sent_at), auth).await
     }
 
     pub async fn update_message(
@@ -2540,7 +2572,7 @@ mod tests {
             let (reply, result) = oneshot::channel();
             old_channel
                 .try_send(Envelope {
-                    op: ChannelOp::Create(f.message(body.into())),
+                    op: ChannelOp::Create(f.message(body.into()), None),
                     auth: Authorization::host(),
                     reply,
                 })

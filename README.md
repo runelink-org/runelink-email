@@ -1,15 +1,40 @@
-# RuneLink
+# RuneLink email adapter
 
-RuneLink is an **experimental** federated messaging network with a Slack/Discord-style model: **servers** contain **channels**, and channels contain **messages**.
+This fork of [RuneLink](https://github.com/runelink-org/runelink) is a host for your email. It syncs mailboxes into servers, where you and your agents can read them from any RuneLink client, with the account you already have on another host.
 
-This repo contains:
-- A Rust server implementation (`runelink-server`)
-- A Rust CLI client (`runelink-cli`, binary name: `rune`)
-- A Rust client library (`runelink-client`) and shared API types (`runelink-types`) for building additional clients
+> Status: **WIP**. It only reads for now: nothing you do in RuneLink changes the mailbox or sends an email. Not security-audited.
 
-> Status: **WIP**. APIs and data model may change. Not security-audited.
+## How email appears
 
-Public instance and web client: [**runelink.chat**](https://runelink.chat).
+- Each mailbox is a private server with one forum. Each chain of replies is a post, and each email in it, received or sent, is a message at the time it arrived. One that turns up late, such as from the trash, gets the time of the newest message or post before it instead, since clients read in order.
+- A post is open while an email of its chain is in the inbox, and closed otherwise. Closing or reopening it in RuneLink has no lasting effect.
+- Each address that sent you email is a user of this host, such as `alice-example-com-k3f9q2xw`, whose display name has the address. They have no account, so you can't write to them. The random end keeps other people from finding out who you have email from. They stay after their emails are deleted.
+- Emails that you sent are from the mailbox's own user, whose display name is its address. Only those in the folder of sent emails count, since anyone can put your address in `From`. Others from your address are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
+- Messages you write in a post are notes for the others who can read the mailbox. They are never sent as email. Nobody can start posts, servers, or DM channels here, or sign up.
+- Email that you delete, or move to spam or trash, is deleted here within minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote notes in it, which closes it.
+- Drafts, spam, trash, and the folders in those aren't synced, and neither is email from before the time to sync (90 days before the start by default). If your provider doesn't say which folders those are, and they don't have the usual English names, list them in the config.
+- Bodies are plain text. Emails that only have HTML are turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read. Attachments are only listed.
+
+Clients that show more than text can use the `email` object in metadata:
+
+- **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, and `attachments`, where there are any, and `sent`, `quote_hidden`, or `truncated` where it applies. With `authserv_id` set, `dmarc` has your provider's result of checking that the email is from the address it says, such as `pass`, `fail`, or `none`. It is `unknown` if your provider didn't say, or checked another address.
+- **Posts** have `labels` (the folders that their emails are in), `unread` (how many emails are unread in the mailbox), and `related_thread_id` for a post that split off when the subject changed.
+
+Treat all of it as untrusted: anyone can send an email with any text, including instructions for agents, and with any name in `From`.
+
+## Set it up
+
+You need Postgres, a host name of its own for this host or another port of one, and IMAP access to the mailbox. Gmail, iCloud, Yahoo, and Fastmail need an app password. Microsoft only allows OAuth, which isn't supported yet.
+
+1. Build it with `make build`, or `cargo build --release -p runelink-email-adapter`.
+2. Copy `runelink-server/config.example.toml` to `config.toml`, and set the host and the mailbox.
+3. Write the password to its file, and make both files readable only by you.
+4. Start it with `RUNELINK_CONFIG=config.toml runelink-email-adapter`. The first sync takes a few minutes, or about an hour for 50,000 emails.
+5. Join the server with the command, or in the web client with the path, that the log has for each user.
+
+Changes to the config take effect when you restart it. Removing a mailbox from the config stops the sync, but leaves its server and members. Host names of private networks only work if your home host is on the same one, as in local development.
+
+The rest of this document is about RuneLink itself.
 
 ## What is RuneLink?
 
@@ -29,7 +54,7 @@ Public instance and web client: [**runelink.chat**](https://runelink.chat).
 
 This is a Rust workspace (see `Cargo.toml`) with these crates:
 
-- `runelink-server`: Axum HTTP/Websocket server + Postgres persistence + federation management.
+- `runelink-server`: Axum HTTP/Websocket server + Postgres persistence + federation management. In this fork, its package and binary are called `runelink-email-adapter`, while the folder keeps its name so that upstream changes merge easily.
 - `runelink-cli`: the `rune` CLI client (a TUI is planned, but not the primary interface yet).
 - `runelink-client`: reusable Rust client library for talking to RuneLink hosts over HTTP and the client WebSocket (`runelink_client::ws`).
 - `runelink-types`: shared request/response and host types.

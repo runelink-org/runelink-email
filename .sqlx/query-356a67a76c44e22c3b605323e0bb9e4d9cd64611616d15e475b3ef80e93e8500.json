@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE email_copies\n        SET seen = $4\n        WHERE mailbox = $1 AND folder = $2 AND uid = ANY($3);\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8Array",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "356a67a76c44e22c3b605323e0bb9e4d9cd64611616d15e475b3ef80e93e8500"
+}

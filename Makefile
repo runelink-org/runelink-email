@@ -36,7 +36,7 @@ test:
 	$(CARGO) +$(TOOLCHAIN) test $(TEST_ARGS)
 
 perf-build:
-	SQLX_OFFLINE=true $(CARGO) +$(TOOLCHAIN) build --release -p runelink-server -p runelink-perf
+	SQLX_OFFLINE=true $(CARGO) +$(TOOLCHAIN) build --release -p runelink-email-adapter -p runelink-perf
 
 # Builds the host at BASE and in this checkout, then compares them on seeded
 # databases of the Postgres server at DATABASE_URL, whose role must be able to
@@ -45,13 +45,13 @@ BASE ?= origin/main
 perf: perf-build
 	rm -rf target/perf/base && git worktree prune
 	git worktree add --detach target/perf/base $(BASE)
-	cd target/perf/base && SQLX_OFFLINE=true $(CARGO) +$(TOOLCHAIN) build --release -p runelink-server --target-dir $(CURDIR)/target/perf
+	cd target/perf/base && SQLX_OFFLINE=true $(CARGO) +$(TOOLCHAIN) build --release -p runelink-email-adapter --target-dir $(CURDIR)/target/perf
 	git worktree remove --force target/perf/base
-	target/release/runelink-perf target/perf/release/runelink-server target/release/runelink-server $(PERF_ARGS)
+	target/release/runelink-perf target/perf/release/runelink-email-adapter target/release/runelink-email-adapter $(PERF_ARGS)
 
 # Keeps seeded hosts running, to measure the web client with.
 perf-serve: perf-build
-	target/release/runelink-perf target/release/runelink-server --serve
+	target/release/runelink-perf target/release/runelink-email-adapter --serve
 
 verify: fmt sqlx-prepare lint build test
 

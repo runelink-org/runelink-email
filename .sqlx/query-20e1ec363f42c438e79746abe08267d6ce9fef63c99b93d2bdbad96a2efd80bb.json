@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM email_copies\n        WHERE mailbox = $1 AND folder = $2 AND uid = ANY($3);\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "20e1ec363f42c438e79746abe08267d6ce9fef63c99b93d2bdbad96a2efd80bb"
+}

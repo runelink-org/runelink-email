@@ -23,6 +23,7 @@ mod capabilities;
 mod channel_tree;
 mod config;
 mod db;
+mod email;
 mod error;
 mod ids;
 mod jwks_resolver;
@@ -46,11 +47,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Cli::parse();
 
     // Initialize logger - reads RUST_LOG environment variable
-    // Examples: RUST_LOG=info, RUST_LOG=debug, RUST_LOG=runelink_server=debug
+    // Examples: RUST_LOG=info, RUST_LOG=debug, RUST_LOG=runelink_email_adapter=debug
     // Defaults to info level if RUST_LOG is not set
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info"),
     )
+    // Its traces have passwords
+    .filter_module("async_imap", log::LevelFilter::Debug)
     .init();
 
     let config_path = std::env::var("RUNELINK_CONFIG")
@@ -117,6 +120,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log::info!("Migrations are up to date for {}.", config.public_host());
 
         tokio::spawn(auth_service::run_expiry(app_state.clone()));
+        for mailbox in &config.mailboxes {
+            tokio::spawn(email::run(app_state.clone(), mailbox.clone()));
+        }
 
         let app = api::router().with_state(app_state);
 

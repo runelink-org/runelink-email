@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM email_folders\n        WHERE mailbox = $1 AND name = $2 AND uid_validity <> $3;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8d49a2354cf374b6c130cb2af9ebef01b07e32d06bb7de900bb5263f4dd1dcf4"
+}

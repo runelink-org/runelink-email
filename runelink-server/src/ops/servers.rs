@@ -335,9 +335,9 @@ pub mod auth {
             Req::ServerAdmin(server_ref).federated_only()
         }
 
+        /// This host only has the servers of its mailboxes.
         pub fn create() -> Req {
-            // TODO: see above
-            Req::Always.federated_only()
+            Req::Never
         }
 
         pub fn get_with_channels(server_ref: ServerRef) -> Req {

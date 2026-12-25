@@ -24,7 +24,8 @@ use crate::{
 
 #[derive(Debug)]
 pub(super) enum ChannelOp {
-    Create(NewMessage),
+    /// Send a message, at the time given for one that was sent before.
+    Create(NewMessage, Option<OffsetDateTime>),
     Update {
         message_id: MessageId,
         update: MessageUpdate,
@@ -50,7 +51,7 @@ pub(super) fn spawn(
             // A message that reopens its archived thread runs alone, as an
             // owner operation does, so that nothing changes the thread, such
             // as its starter message, before clients hear about it.
-            let reopens = matches!(op, ChannelOp::Create(_))
+            let reopens = matches!(op, ChannelOp::Create(..))
                 && state.archived_text_channels.contains(&text_channel_id);
             if reopens {
                 // Refused before taking the write lock, which holds up the
@@ -151,10 +152,10 @@ async fn execute(
 ) -> ApiResult<(Message, Vec<Update>)> {
     let host = ctx.config.public_host();
     let is_forum = state.forum_text_channels.contains(&text_channel_id);
-    let reopens = matches!(op, ChannelOp::Create(_))
+    let reopens = matches!(op, ChannelOp::Create(..))
         && state.archived_text_channels.contains(&text_channel_id);
     // The most common operation, with a single write, needs no transaction
-    if matches!(op, ChannelOp::Create(_)) && !reopens {
+    if matches!(op, ChannelOp::Create(..)) && !reopens {
         let mut conn = ctx.db_pool.acquire().await?;
         check_auth(ctx, owner, state, &auth, &mut conn).await?;
         if is_forum {
@@ -163,7 +164,7 @@ async fn execute(
                     .into(),
             ));
         }
-        let now = clock.next(&mut conn, text_channel_id).await?;
+        let now = clock.next(&mut conn, text_channel_id, sent_at(&op)).await?;
         let message = apply(&mut conn, host, text_channel_id, op, now).await?;
         let update = message_upserted(owner, message.clone());
         return Ok((message, vec![update]));
@@ -184,7 +185,7 @@ async fn execute(
     if is_forum {
         clock.last = None;
     }
-    let now = clock.next(&mut tx, text_channel_id).await?;
+    let now = clock.next(&mut tx, text_channel_id, sent_at(&op)).await?;
     let is_delete = matches!(op, ChannelOp::Delete(_));
     let mut message = apply(&mut tx, host, text_channel_id, op, now).await?;
     tx.commit().await?;
@@ -209,6 +210,14 @@ async fn execute(
     Ok((message, updates))
 }
 
+/// When a message that was sent before was sent.
+fn sent_at(op: &ChannelOp) -> Option<OffsetDateTime> {
+    match op {
+        ChannelOp::Create(_, sent_at) => *sent_at,
+        _ => None,
+    }
+}
+
 async fn apply(
     conn: &mut PgConnection,
     host: &Host,
@@ -217,7 +226,7 @@ async fn apply(
     now: OffsetDateTime,
 ) -> ApiResult<Message> {
     match op {
-        ChannelOp::Create(new_message) => {
+        ChannelOp::Create(new_message, _) => {
             if let Some(reply_to) = new_message.reply_to {
                 check_reply_target(conn, host, text_channel_id, reply_to)
                     .await?;
@@ -297,8 +306,9 @@ impl Clock {
         &mut self,
         conn: &mut PgConnection,
         text_channel_id: TextChannelId,
+        sent_at: Option<OffsetDateTime>,
     ) -> ApiResult<OffsetDateTime> {
-        let next = next_time(conn, text_channel_id, self.last).await?;
+        let next = next_time(conn, text_channel_id, self.last, sent_at).await?;
         self.last = Some(next);
         Ok(next)
     }
@@ -307,17 +317,18 @@ impl Clock {
 /// A time later than any already stored on a text channel's messages, or
 /// than `last`, if the caller knows the latest, at the database's
 /// microsecond precision so that the caller knows the stored value without
-/// reading it back.
+/// reading it back. That is now, or `sent_at` for a message sent before.
 pub(super) async fn next_time(
     conn: &mut PgConnection,
     text_channel_id: TextChannelId,
     last: Option<OffsetDateTime>,
+    sent_at: Option<OffsetDateTime>,
 ) -> ApiResult<OffsetDateTime> {
     let last = match last {
         Some(last) => Some(last),
         None => queries::messages::latest_time(conn, text_channel_id).await?,
     };
-    let now = crate::db::now();
+    let now = sent_at.map_or_else(crate::db::now, crate::db::to_microseconds);
     Ok(match last {
         Some(last) => now.max(last + Duration::microseconds(1)),
         None => now,
