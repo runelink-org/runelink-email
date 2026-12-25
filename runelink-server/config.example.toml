@@ -28,9 +28,11 @@ address = "you@example.com"
 users = ["you@runelink.example"]
 # How many days of email to sync at first. Older email stays in the mailbox.
 # history_days = 90
-# The name that your provider gives itself in the Authentication-Results
-# headers of emails you receive. If it's set, messages have the results of its
-# checks (SPF, DKIM, and DMARC) of who emails are really from.
+# The name that your provider gives itself at the start of the
+# Authentication-Results headers of emails you receive, or the domain that such
+# names end with. If it's set, messages have its result of checking who emails
+# are really from (DMARC). Only set it if your provider removes headers with its
+# name that emails already came with.
 # authserv_id = "mx.google.com"
 
 [hosts.mailboxes.imap]

@@ -46,7 +46,7 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 /// How long to leave out what can't be read before trying it again.
-const UNREADABLE_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+const UNREADABLE_FOR: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, thiserror::Error)]
 enum EmailError {
@@ -72,11 +72,14 @@ struct Syncer {
     /// The user that the mailbox's own emails are from.
     owner: UserRef,
     /// Emails that can't be read, by folder and UID, and since when they are
-    /// left out. The UID is 0, which no email has, for whole folders.
+    /// left out. The UID is 0, which no email has, for folders that can't be
+    /// opened, which are still tried each time.
     unreadable: HashMap<(String, u32), Instant>,
     /// Whether an email was just found to be unreadable, so that they are
     /// read one by one to find which.
     is_careful: bool,
+    /// When the last sync of all folders started.
+    synced_at: Option<OffsetDateTime>,
 }
 
 /// Sync a mailbox for as long as the host runs.
@@ -137,7 +140,14 @@ impl Syncer {
             ),
             unreadable: HashMap::new(),
             is_careful: false,
+            synced_at: None,
         };
+        queries::email::update_imap_host(
+            pool,
+            &syncer.mailbox.address,
+            &config.imap.host,
+        )
+        .await?;
         // Before connecting, so that it happens even if that fails
         syncer.remove_access().await?;
         Ok(syncer)
@@ -152,24 +162,33 @@ impl Syncer {
         let mut connection =
             Connection::open(&self.config.imap, &self.config.address).await?;
         loop {
+            let started = Instant::now();
             let folders = connection.folders().await?;
             self.sync(&mut connection, &folders).await?;
             self.post(&folders).await?;
             *delay = MIN_RETRY_DELAY;
             if !*has_synced {
-                *has_synced = true;
-                log::info!("Synced mailbox {}", self.config.address);
                 // Now, so that they aren't told about each old email
                 self.invite_users().await?;
+                *has_synced = true;
+                log::info!("Synced mailbox {}", self.config.address);
             }
-            let inbox = folders
+            // New emails are found in the inbox until all folders are due
+            let Some(inbox) = folders
                 .iter()
-                .find(|folder| folder.kind == FolderKind::Inbox);
-            match inbox {
-                Some(inbox) => {
-                    connection = connection.wait(inbox, SYNC_INTERVAL).await?;
+                .find(|folder| folder.kind == FolderKind::Inbox)
+            else {
+                continue;
+            };
+            loop {
+                let rest = SYNC_INTERVAL.saturating_sub(started.elapsed());
+                let changed;
+                (connection, changed) = connection.wait(inbox, rest).await?;
+                if !changed {
+                    break;
                 }
-                None => tokio::time::sleep(SYNC_INTERVAL).await,
+                self.sync_folder(&mut connection, inbox).await?;
+                self.post(&folders).await?;
             }
         }
     }
@@ -290,6 +309,7 @@ async fn create_mailbox(
         server_id: server.id,
         forum_channel_id,
         synced_since: (OffsetDateTime::now_utc() - history).date(),
+        imap_host: config.imap.host.clone(),
     };
     let mut tx = state.db_pool.begin().await?;
     queries::email::insert_mailbox(&mut *tx, &mailbox).await?;

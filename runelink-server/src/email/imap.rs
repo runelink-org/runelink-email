@@ -4,13 +4,13 @@ use std::{collections::HashSet, fmt::Debug, sync::Arc, time::Duration};
 
 use async_imap::{
     Client, Session,
+    error::Error,
     extensions::idle::IdleResponse,
-    imap_proto::{BodyStructure, NameAttribute},
-    types::Fetch,
+    imap_proto::{
+        AttributeValue, MailboxDatum, NameAttribute, Response, Status,
+    },
 };
 use base64::{Engine as _, alphabet::Alphabet, engine};
-use futures_util::TryStreamExt;
-use mail_parser::MessageParser;
 use time::{Date, OffsetDateTime, macros::format_description};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -18,7 +18,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 
-use super::{config::ImapConfig, parse::Attachment};
+use super::config::ImapConfig;
 
 /// How long the server may take over a command, or over a batch of emails.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -27,6 +27,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// Emails that are larger are only read up to here, which leaves out most
 /// attachments but hardly any text.
 const MAX_EMAIL_BYTES: u32 = 1024 * 1024;
+/// How much to read of headers, which are read for many emails at once.
+const MAX_HEADER_BYTES: u32 = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImapError {
@@ -36,20 +38,20 @@ pub enum ImapError {
     Login(String),
     #[error("the server took too long to answer")]
     Timeout,
-    #[error("{0}")]
-    Imap(#[from] async_imap::error::Error),
+    // Some errors have everything that was read
+    #[error("{:.300}", .0.to_string())]
+    Imap(#[from] Error),
 }
 
 impl ImapError {
     /// Whether the server answered that it won't do it.
     pub fn is_refusal(&self) -> bool {
-        matches!(self, Self::Imap(async_imap::error::Error::No(_)))
+        matches!(self, Self::Imap(Error::No(_)))
     }
 
     /// Whether the server answered with something that can't be read, which
     /// trying again won't change.
     pub fn is_unreadable(&self) -> bool {
-        use async_imap::error::Error;
         match self {
             Self::Imap(Error::Parse(_) | Error::Bad(_) | Error::No(_)) => true,
             // Responses that the parser refuses
@@ -75,6 +77,10 @@ pub enum FolderKind {
     /// Has every email, along with the folders it is in.
     All,
     Other,
+    /// Left out, along with the folders in it: drafts, spam, and trash.
+    Excluded,
+    /// Can't be opened, or shows emails that are in other folders.
+    Unused,
 }
 
 #[derive(Clone, Debug)]
@@ -102,8 +108,8 @@ pub struct Headers {
 pub struct RawEmail {
     pub received_at: OffsetDateTime,
     pub raw: Vec<u8>,
-    /// The attachments, if `raw` was cut off.
-    pub attachments: Option<Vec<Attachment>>,
+    /// Whether `raw` is only the start of the email.
+    pub is_cut_off: bool,
 }
 
 pub struct Connection {
@@ -134,10 +140,7 @@ impl Connection {
         let stream = limited(TIMEOUT, connect(config)).await?;
         let mut client = Client::new(stream);
         limited(TIMEOUT, async {
-            client
-                .read_response()
-                .await?
-                .ok_or(async_imap::error::Error::ConnectionLost)
+            client.read_response().await?.ok_or(Error::ConnectionLost)
         })
         .await?;
         let username = config.username.as_deref().unwrap_or(address);
@@ -146,8 +149,7 @@ impl Connection {
                 .login(username, password.trim_end_matches(['\r', '\n']))
                 .await
                 .map_err(|(error, _)| match error {
-                    async_imap::error::Error::No(reason)
-                    | async_imap::error::Error::Bad(reason) => {
+                    Error::No(reason) | Error::Bad(reason) => {
                         ImapError::Login(reason)
                     }
                     error => error.into(),
@@ -163,30 +165,75 @@ impl Connection {
 
     /// The folders to sync, without drafts, spam, and trash.
     pub async fn folders(&mut self) -> ImapResult<Vec<Folder>> {
-        let names = limited(TIMEOUT, async {
-            self.session
-                .list(Some(""), Some("*"))
-                .await?
-                .try_collect::<Vec<_>>()
-                .await
-        })
-        .await?;
-        Ok(names
-            .iter()
-            .filter_map(|name| {
+        let mut excluded = Vec::new();
+        let mut folders = self
+            .run(TIMEOUT, "LIST \"\" \"*\"".into(), |response| {
+                let Response::MailboxData(MailboxDatum::List(list)) = response
+                else {
+                    return None;
+                };
                 // The library leaves the escaping of quoted names in
-                let unescaped =
-                    name.name().replace("\\\\", "\\").replace("\\\"", "\"");
-                let title = decode_folder_name(&unescaped);
+                let name =
+                    list.name.replace("\\\\", "\\").replace("\\\"", "\"");
+                let title = decode_folder_name(&name);
+                let delimiter = list.delimiter.as_deref();
                 let kind =
-                    folder_kind(&title, name.delimiter(), name.attributes())?;
-                Some(Folder {
-                    name: unescaped,
-                    title,
-                    kind,
-                })
+                    folder_kind(&title, delimiter, &list.name_attributes);
+                if let (FolderKind::Excluded, Some(delimiter)) =
+                    (kind, delimiter)
+                {
+                    excluded.push(format!("{name}{delimiter}"));
+                }
+                Some(Folder { name, title, kind })
             })
-            .collect())
+            .await?;
+        folders.retain(|folder| {
+            !matches!(folder.kind, FolderKind::Excluded | FolderKind::Unused)
+                && !excluded.iter().any(|name| folder.name.starts_with(name))
+        });
+        // Every mailbox has one, so emails would seem to be deleted
+        if !folders
+            .iter()
+            .any(|folder| folder.kind == FolderKind::Inbox)
+        {
+            return Err(Error::No("the inbox isn't listed".into()).into());
+        }
+        Ok(folders)
+    }
+
+    /// Run a command, and collect what is in its responses. The library's own
+    /// methods for commands with many responses take a refusal, or a
+    /// connection that ends early, for having no more of them.
+    async fn run<T>(
+        &mut self,
+        timeout: Duration,
+        command: String,
+        mut read: impl FnMut(&Response) -> Option<T>,
+    ) -> ImapResult<Vec<T>> {
+        limited(timeout, async {
+            let id = self.session.run_command(command).await?;
+            let mut found = Vec::new();
+            while let Some(response) = self.session.read_response().await? {
+                let response = response.parsed();
+                match response {
+                    Response::Done {
+                        tag,
+                        status,
+                        outcome,
+                    } if *tag == id => {
+                        let reason = || format!("{:?}", outcome.information);
+                        return match status {
+                            Status::Ok => Ok(found),
+                            Status::No => Err(Error::No(reason())),
+                            _ => Err(Error::Bad(reason())),
+                        };
+                    }
+                    response => found.extend(read(response)),
+                }
+            }
+            Err(Error::ConnectionLost)
+        })
+        .await
     }
 
     /// Open a folder and find its emails that arrived since a date.
@@ -202,15 +249,14 @@ impl Connection {
                 "[day padding:none]-[month repr:short]-[year]"
             ))
             .expect("dates have what the format needs");
-        let mut search = async |query: String| {
-            limited(TIMEOUT, self.session.uid_search(query)).await
-        };
         let mut uids = HashSet::new();
         let mut seen = HashSet::new();
         // Some servers refuse to search an empty folder
         if mailbox.exists > 0 {
-            uids = search(format!("SINCE {since} UNDELETED")).await?;
-            seen = search(format!("SINCE {since} UNDELETED SEEN")).await?;
+            // Folders with every email have drafts too
+            let query = format!("SINCE {since} UNDELETED UNDRAFT");
+            seen = self.search(&format!("{query} SEEN")).await?;
+            uids = self.search(&query).await?;
         }
         Ok(FolderState {
             uid_validity: mailbox.uid_validity.unwrap_or_default(),
@@ -219,21 +265,40 @@ impl Connection {
         })
     }
 
+    async fn search(&mut self, query: &str) -> ImapResult<HashSet<u32>> {
+        let found = self
+            .run(TIMEOUT, format!("UID SEARCH {query}"), |response| {
+                match response {
+                    Response::MailboxData(MailboxDatum::Search(uids)) => {
+                        Some(uids.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .await?;
+        Ok(found.into_iter().flatten().collect())
+    }
+
     /// The headers of emails in the open folder. Emails that are gone are
     /// left out.
     pub async fn headers(&mut self, uids: &[u32]) -> ImapResult<Vec<Headers>> {
-        Ok(self
-            .fetch(uids, "(UID RFC822.SIZE BODY.PEEK[HEADER])")
-            .await?
-            .into_iter()
-            .filter_map(|fetch| {
-                Some(Headers {
-                    uid: fetch.uid?,
-                    size: fetch.size?,
-                    raw: fetch.header()?.into(),
-                })
+        let query = format!(
+            "(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"
+        );
+        self.fetch(uids, &query, |values| {
+            Some(Headers {
+                uid: find(values, |value| match value {
+                    AttributeValue::Uid(uid) => Some(*uid),
+                    _ => None,
+                })?,
+                size: find(values, |value| match value {
+                    AttributeValue::Rfc822Size(size) => Some(*size),
+                    _ => None,
+                })?,
+                raw: find(values, body_section)?,
             })
-            .collect())
+        })
+        .await
     }
 
     /// An email in the open folder, unless it is gone.
@@ -242,77 +307,68 @@ impl Connection {
         headers: &Headers,
     ) -> ImapResult<Option<RawEmail>> {
         let is_cut_off = headers.size > MAX_EMAIL_BYTES;
-        let query = if is_cut_off {
-            format!(
-                "(UID INTERNALDATE BODYSTRUCTURE BODY.PEEK[]<0.{MAX_EMAIL_BYTES}>)"
-            )
-        } else {
-            "(UID INTERNALDATE BODY.PEEK[])".into()
-        };
-        Ok(self
-            .fetch(&[headers.uid], &query)
-            .await?
-            .into_iter()
-            .find_map(|fetch| {
-                let received_at = OffsetDateTime::from_unix_timestamp(
-                    fetch.internal_date()?.timestamp(),
-                )
-                .ok()?;
+        let query =
+            format!("(UID INTERNALDATE BODY.PEEK[]<0.{MAX_EMAIL_BYTES}>)");
+        let emails = self
+            .fetch(&[headers.uid], &query, |values| {
+                let received_at = find(values, |value| match value {
+                    AttributeValue::InternalDate(date) => parse_date(date),
+                    _ => None,
+                })?;
                 Some(RawEmail {
-                    received_at,
-                    raw: fetch.body()?.into(),
-                    attachments: is_cut_off.then(|| {
-                        let mut attachments = Vec::new();
-                        if let Some(structure) = fetch.bodystructure() {
-                            list_attachments(structure, &mut attachments);
-                        }
-                        attachments
-                    }),
+                    // Later emails can't be posted before one from the future
+                    received_at: received_at.min(OffsetDateTime::now_utc()),
+                    raw: find(values, body_section)?,
+                    is_cut_off,
                 })
-            }))
+            })
+            .await?;
+        Ok(emails.into_iter().next())
     }
 
-    async fn fetch(
+    /// Responses without what `read` needs are left out, since servers can
+    /// also tell about other changes to emails in them.
+    async fn fetch<T>(
         &mut self,
         uids: &[u32],
         query: &str,
-    ) -> ImapResult<Vec<Fetch>> {
-        limited(FETCH_TIMEOUT, async {
-            self.session
-                .uid_fetch(uid_set(uids), query)
-                .await?
-                .try_collect()
-                .await
+        mut read: impl FnMut(&[AttributeValue]) -> Option<T>,
+    ) -> ImapResult<Vec<T>> {
+        let command = format!("UID FETCH {} {query}", uid_set(uids));
+        self.run(FETCH_TIMEOUT, command, |response| match response {
+            Response::Fetch(_, values) => read(values),
+            _ => None,
         })
         .await
     }
 
-    /// Wait for something to change in a folder, or at most for `timeout`.
-    /// Servers that can't tell are only given the time.
+    /// Wait for something to change in a folder, or at most for `timeout`,
+    /// returning whether it did. Servers that can't tell are only given the
+    /// time.
     pub async fn wait(
         mut self,
         folder: &Folder,
         timeout: Duration,
-    ) -> ImapResult<Self> {
+    ) -> ImapResult<(Self, bool)> {
         if !self.can_idle {
             tokio::time::sleep(timeout).await;
-            return Ok(self);
+            return Ok((self, false));
         }
         limited(TIMEOUT, self.session.examine(&folder.name)).await?;
         let mut idle = self.session.idle();
         limited(TIMEOUT, idle.init()).await?;
         let (response, _interrupt) = idle.wait_with_timeout(timeout);
         // The timeout given starts again with each keepalive
-        match tokio::time::timeout(timeout, response).await {
-            Err(_) | Ok(Ok(IdleResponse::Timeout)) => {}
-            Ok(Ok(IdleResponse::NewData(_))) => {}
+        let changed = match tokio::time::timeout(timeout, response).await {
+            Err(_) | Ok(Ok(IdleResponse::Timeout)) => false,
+            Ok(Ok(IdleResponse::NewData(_))) => true,
             Ok(Ok(IdleResponse::ManualInterrupt)) => {
-                return Err(async_imap::error::Error::ConnectionLost.into());
+                return Err(Error::ConnectionLost.into());
             }
             Ok(Err(error)) => return Err(error.into()),
-        }
+        };
         self.session = limited(TIMEOUT, idle.done()).await?;
-        Ok(self)
+        Ok((self, changed))
     }
 }
 
@@ -343,6 +399,30 @@ async fn connect(config: &ImapConfig) -> ImapResult<Box<dyn Stream>> {
     Ok(Box::new(stream))
 }
 
+fn find<T>(
+    values: &[AttributeValue],
+    read: impl Fn(&AttributeValue) -> Option<T>,
+) -> Option<T> {
+    values.iter().find_map(read)
+}
+
+fn body_section(value: &AttributeValue) -> Option<Vec<u8>> {
+    match value {
+        AttributeValue::BodySection {
+            data: Some(data), ..
+        } => Some(data.to_vec()),
+        _ => None,
+    }
+}
+
+/// Parse a time such as ` 5-Dec-2026 09:30:00 +0100`.
+fn parse_date(date: &str) -> Option<OffsetDateTime> {
+    let format = format_description!(
+        "[day padding:none]-[month repr:short]-[year] [hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
+    );
+    OffsetDateTime::parse(date.trim(), format).ok()
+}
+
 /// UIDs as a set, such as `1:3,5`.
 fn uid_set(uids: &[u32]) -> String {
     let mut uids = uids.to_vec();
@@ -356,51 +436,57 @@ fn uid_set(uids: &[u32]) -> String {
         .join(",")
 }
 
-/// What a folder is for, or `None` if it shouldn't be synced. Servers that
-/// don't say are judged by the names that mail clients commonly use.
+/// What a folder is for. Servers that don't say are judged by the names that
+/// mail clients commonly use.
 fn folder_kind(
     title: &str,
     delimiter: Option<&str>,
     attributes: &[NameAttribute],
-) -> Option<FolderKind> {
+) -> FolderKind {
     if title.eq_ignore_ascii_case("INBOX") {
-        return Some(FolderKind::Inbox);
+        return FolderKind::Inbox;
     }
-    for attribute in attributes {
-        match attribute {
-            NameAttribute::NoSelect
-            | NameAttribute::Drafts
-            | NameAttribute::Junk
-            | NameAttribute::Trash
-            // Shows emails that are in other folders
-            | NameAttribute::Flagged => return None,
-            NameAttribute::Extension(name)
-                if ["\\nonexistent", "\\important"]
-                    .contains(&&*name.to_ascii_lowercase()) =>
-            {
-                return None;
-            }
-            NameAttribute::Sent => return Some(FolderKind::Sent),
-            NameAttribute::All => return Some(FolderKind::All),
-            NameAttribute::Archive => return Some(FolderKind::Other),
-            _ => {}
+    let known = attributes.iter().find_map(|attribute| match attribute {
+        NameAttribute::Drafts | NameAttribute::Junk | NameAttribute::Trash => {
+            Some(FolderKind::Excluded)
         }
-    }
+        NameAttribute::Flagged => Some(FolderKind::Unused),
+        NameAttribute::Extension(name)
+            if name.eq_ignore_ascii_case("\\important") =>
+        {
+            Some(FolderKind::Unused)
+        }
+        NameAttribute::Sent => Some(FolderKind::Sent),
+        NameAttribute::All => Some(FolderKind::All),
+        NameAttribute::Archive => Some(FolderKind::Other),
+        _ => None,
+    });
     let name = title.to_lowercase();
     let name = delimiter
         .and_then(|delimiter| {
             name.strip_prefix("inbox")?.strip_prefix(delimiter)
         })
         .unwrap_or(&name);
-    match name {
+    let kind = known.unwrap_or(match name {
         "drafts" | "draft" | "trash" | "bin" | "deleted" | "deleted items"
         | "deleted messages" | "junk" | "junk email" | "junk e-mail"
-        | "spam" | "bulk" | "bulk mail" => None,
+        | "spam" | "bulk" | "bulk mail" => FolderKind::Excluded,
         "sent" | "sent items" | "sent messages" | "sent mail" => {
-            Some(FolderKind::Sent)
+            FolderKind::Sent
         }
-        _ => Some(FolderKind::Other),
+        _ => FolderKind::Other,
+    });
+    let cannot_open = attributes.iter().any(|attribute| match attribute {
+        NameAttribute::NoSelect => true,
+        NameAttribute::Extension(name) => {
+            name.eq_ignore_ascii_case("\\nonexistent")
+        }
+        _ => false,
+    });
+    if cannot_open && kind != FolderKind::Excluded {
+        return FolderKind::Unused;
     }
+    kind
 }
 
 /// Folder names are in a variant of UTF-7 (RFC 3501, section 5.1.3). Names
@@ -438,76 +524,6 @@ fn decode_utf7(name: &str) -> Option<String> {
     Some(decoded)
 }
 
-/// The parts of an email that aren't its text.
-fn list_attachments(
-    structure: &BodyStructure,
-    attachments: &mut Vec<Attachment>,
-) {
-    let (common, other) = match structure {
-        BodyStructure::Multipart { bodies, .. } => {
-            for body in bodies {
-                list_attachments(body, attachments);
-            }
-            return;
-        }
-        BodyStructure::Basic { common, other, .. }
-        | BodyStructure::Text { common, other, .. }
-        | BodyStructure::Message { common, other, .. } => (common, other),
-    };
-    // Written as headers again, so that the parser decodes the names
-    let params = |params: &Option<Vec<(_, _)>>| {
-        params
-            .iter()
-            .flatten()
-            .map(
-                |(name, value): &(
-                    std::borrow::Cow<str>,
-                    std::borrow::Cow<str>,
-                )| {
-                    format!(
-                        "; {name}=\"{}\"",
-                        value.replace('\\', "\\\\").replace('"', "\\\"")
-                    )
-                },
-            )
-            .collect::<String>()
-    };
-    let content_type = format!("{}/{}", common.ty.ty, common.ty.subtype);
-    let mut headers =
-        format!("Content-Type: {content_type}{}", params(&common.ty.params));
-    if let Some(disposition) = &common.disposition {
-        headers.push_str(&format!(
-            "\r\nContent-Disposition: {}{}",
-            disposition.ty,
-            params(&disposition.params)
-        ));
-    }
-    headers.push_str("\r\n\r\n");
-    let part = MessageParser::default().parse_headers(&headers);
-    let name = part.as_ref().and_then(|part| part.attachment_name());
-    let is_attachment = common
-        .disposition
-        .as_ref()
-        .is_some_and(|value| value.ty.eq_ignore_ascii_case("attachment"));
-    if matches!(structure, BodyStructure::Text { .. })
-        && name.is_none()
-        && !is_attachment
-    {
-        return;
-    }
-    let is_base64 = matches!(
-        other.transfer_encoding,
-        async_imap::imap_proto::ContentEncoding::Base64
-    );
-    let size = other.octets as usize;
-    attachments.push(Attachment::new(
-        name,
-        &content_type.to_lowercase(),
-        // Encoded with line breaks, so this is about right
-        if is_base64 { size / 78 * 57 } else { size },
-    ));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +538,21 @@ mod tests {
     }
 
     #[test]
+    fn dates_are_parsed() {
+        for (date, timestamp) in [
+            (" 5-Dec-2026 09:30:00 +0100", 1796459400),
+            ("05-Dec-2026 09:30:00 +0100", 1796459400),
+            ("25-Dec-2026 00:00:00 -0330", 1798169400),
+        ] {
+            assert_eq!(
+                parse_date(date).map(OffsetDateTime::unix_timestamp),
+                Some(timestamp),
+                "{date}"
+            );
+        }
+    }
+
+    #[test]
     fn folder_names_are_decoded() {
         assert_eq!(decode_folder_name("Entw&APw-rfe"), "Entwürfe");
         assert_eq!(decode_folder_name("R&-D"), "R&D");
@@ -532,20 +563,23 @@ mod tests {
     }
 
     #[test]
-    fn drafts_spam_and_trash_are_left_out() {
+    fn folders_are_told_apart() {
         let kind = |title: &str, attributes: &[NameAttribute]| {
             folder_kind(title, Some("."), attributes)
         };
-        assert_eq!(kind("Inbox", &[]), Some(FolderKind::Inbox));
-        assert_eq!(kind("[Gmail]/Spam", &[NameAttribute::Junk]), None);
-        assert_eq!(kind("INBOX.Trash", &[]), None);
-        assert_eq!(kind("Papierkorb", &[NameAttribute::Trash]), None);
-        assert_eq!(kind("INBOX.Sent", &[]), Some(FolderKind::Sent));
-        assert_eq!(kind("Work.Drafts", &[]), Some(FolderKind::Other));
-        assert_eq!(kind("Work", &[]), Some(FolderKind::Other));
-        assert_eq!(
-            kind("[Gmail]/All Mail", &[NameAttribute::All]),
-            Some(FolderKind::All)
-        );
+        use FolderKind::*;
+        let no_select = NameAttribute::NoSelect;
+        for (title, attributes, expected) in [
+            ("Inbox", vec![], Inbox),
+            ("[Gmail]", vec![no_select.clone()], Unused),
+            ("[Gmail]/Spam", vec![NameAttribute::Junk], Excluded),
+            ("[Gmail]/All Mail", vec![NameAttribute::All], All),
+            ("INBOX.Trash", vec![no_select], Excluded),
+            ("Papierkorb", vec![NameAttribute::Trash], Excluded),
+            ("INBOX.Sent", vec![], Sent),
+            ("Work.Drafts", vec![], Other),
+        ] {
+            assert_eq!(kind(title, &attributes), expected, "{title}");
+        }
     }
 }

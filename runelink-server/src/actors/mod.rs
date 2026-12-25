@@ -811,10 +811,32 @@ impl Actors {
         thread_id: ServerThreadId,
         auth: Authorization,
     ) -> ApiResult<()> {
-        let op = ServerOp::DeleteThread(thread_id);
+        let op = ServerOp::DeleteThread {
+            thread_id,
+            only_empty: false,
+        };
         match self.server_op(server_id, op, auth).await? {
             ServerOutput::Done => Ok(()),
             output => Err(unexpected(output)),
+        }
+    }
+
+    /// Delete a thread unless someone wrote in it, besides a post's starter
+    /// message. Returns whether it was deleted.
+    pub async fn delete_empty_thread(
+        &self,
+        server_id: ServerId,
+        thread_id: ServerThreadId,
+    ) -> ApiResult<bool> {
+        let op = ServerOp::DeleteThread {
+            thread_id,
+            only_empty: true,
+        };
+        match self.server_op(server_id, op, Authorization::host()).await {
+            Ok(ServerOutput::Done) => Ok(true),
+            Ok(output) => Err(unexpected(output)),
+            Err(ApiError::Conflict(_)) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

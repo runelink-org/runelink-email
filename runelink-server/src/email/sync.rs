@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::{
     EmailResult, Syncer, UNREADABLE_FOR,
-    imap::{Connection, Folder, Headers, ImapError, RawEmail},
+    imap::{Connection, Folder, FolderKind, Headers, ImapError, RawEmail},
     parse,
 };
 use crate::queries::{self, email::Copy};
@@ -13,13 +13,14 @@ use crate::queries::{self, email::Copy};
 const BATCH: usize = 200;
 
 impl Syncer {
-    /// Find what changed in the folders since the last time, and store new
+    /// Find what changed in all folders since the last time, and store new
     /// emails to post. If this fails, nothing is taken for deleted.
     pub(super) async fn sync(
         &mut self,
         connection: &mut Connection,
         folders: &[Folder],
     ) -> EmailResult<()> {
+        let started_at = crate::db::now();
         let names = folders
             .iter()
             .map(|folder| folder.name.clone())
@@ -33,20 +34,20 @@ impl Syncer {
         self.unreadable
             .retain(|_, since| since.elapsed() < UNREADABLE_FOR);
         for folder in folders {
-            if !self.is_left_out(folder, 0) {
-                self.sync_folder(connection, folder).await?;
-            }
+            self.sync_folder(connection, folder).await?;
         }
         self.is_careful = false;
         queries::email::update_missing(
             &*self.state.db_pool,
             &self.config.address,
+            started_at,
         )
         .await?;
+        self.synced_at = Some(started_at);
         Ok(())
     }
 
-    async fn sync_folder(
+    pub(super) async fn sync_folder(
         &mut self,
         connection: &mut Connection,
         folder: &Folder,
@@ -56,10 +57,15 @@ impl Syncer {
             .await
         {
             Ok(found) => found,
-            // Such as one that this user may only list
-            Err(error) if error.is_refusal() => {
-                log::warn!("Leaving out folder {}: {error}", folder.title);
-                self.leave_out(folder, 0);
+            // Such as one that this user may only list. What is known of it
+            // stays.
+            Err(error)
+                if error.is_refusal() && folder.kind != FolderKind::Inbox =>
+            {
+                if !self.is_left_out(folder, 0) {
+                    log::warn!("Can't open folder {}: {error}", folder.title);
+                    self.leave_out(folder, 0);
+                }
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -163,7 +169,6 @@ impl Syncer {
             Ok(Some(raw)) => raw,
             Ok(None) => return Ok(()),
             Err(error) => {
-                self.is_careful = true;
                 self.note_unreadable(folder, &[headers.uid], &error);
                 return Err(error.into());
             }
@@ -172,11 +177,11 @@ impl Syncer {
         let RawEmail {
             received_at,
             raw,
-            attachments,
+            is_cut_off,
         } = raw;
         // Large emails take a while, and a panic only fails this one
         let parsed = tokio::task::spawn_blocking(move || {
-            parse::parse(&raw, attachments, authserv_id.as_deref())
+            parse::parse(&raw, is_cut_off, authserv_id.as_deref())
         })
         .await;
         let email = match parsed {
@@ -204,8 +209,8 @@ impl Syncer {
         Ok(())
     }
 
-    /// After a failure that will happen again, read emails one by one until
-    /// the one that causes it is known, and leave it out from then on.
+    /// After a failure that may happen again, read emails one by one, and leave
+    /// out the one that causes it for a while.
     fn note_unreadable(
         &mut self,
         folder: &Folder,
@@ -224,6 +229,7 @@ impl Syncer {
         }
         self.is_careful = true;
     }
+
     fn leave_out(&mut self, folder: &Folder, uid: u32) {
         self.unreadable
             .insert((folder.name.clone(), uid), Instant::now());

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO mailboxes (\n            address, server_id, forum_channel_id, synced_since, imap_host\n        )\n        VALUES ($1, $2, $3, $4, $5);\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid",
+        "Date",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b94012b91dfec2c182ad494dcf0ca33c8a10fb744c5e4971904ec5baf6703b8a"
+}

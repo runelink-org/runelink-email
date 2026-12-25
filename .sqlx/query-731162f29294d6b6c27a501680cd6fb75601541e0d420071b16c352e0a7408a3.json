@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT NOT EXISTS (\n            SELECT 1 FROM server_threads t\n            JOIN messages m ON m.text_channel_id = t.text_channel_id\n            WHERE t.id = $1 AND m.deleted_at IS NULL\n        ) AS \"is_empty!\";\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_empty!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "731162f29294d6b6c27a501680cd6fb75601541e0d420071b16c352e0a7408a3"
+}

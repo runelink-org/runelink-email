@@ -2,10 +2,7 @@
 //! building a page from them, since a crafted email could make that take very
 //! long, or more memory than there is.
 
-use std::{
-    cell::RefCell,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, time::Instant};
 
 use html5ever::{
     Attribute,
@@ -16,19 +13,16 @@ use html5ever::{
     },
 };
 
-/// How long to read an email's HTML before leaving out the rest, which only
-/// crafted ones take.
-const MAX_TIME: Duration = Duration::from_secs(2);
 /// How much to read before looking at the time.
 const CHUNK_BYTES: usize = 4 * 1024;
 const MAX_QUOTE_DEPTH: usize = 5;
 
-pub fn to_text(html: &str) -> String {
-    let start = Instant::now();
+/// Read HTML until a deadline, returning its text and whether that is all.
+pub fn to_text(html: &str, deadline: Instant) -> (String, bool) {
     let tokenizer =
         Tokenizer::new(Sink(RefCell::default()), Default::default());
     let mut rest = html;
-    while !rest.is_empty() && start.elapsed() < MAX_TIME {
+    while !rest.is_empty() && Instant::now() < deadline {
         let (chunk, after) =
             rest.split_at(rest.ceil_char_boundary(CHUNK_BYTES));
         rest = after;
@@ -38,7 +32,9 @@ pub fn to_text(html: &str) -> String {
         let _ = tokenizer.feed(&input);
     }
     tokenizer.end();
-    tokenizer.sink.0.into_inner().text
+    let mut writer = tokenizer.sink.0.into_inner();
+    writer.end_link();
+    (writer.text, rest.is_empty())
 }
 
 struct Sink(RefCell<Writer>);
@@ -58,6 +54,8 @@ struct Writer {
     is_hidden: bool,
     /// The target of the open link, and where its text starts.
     link: Option<(String, usize)>,
+    /// Where links without a host lead.
+    base: Option<String>,
 }
 
 impl TokenSink for Sink {
@@ -75,6 +73,11 @@ impl TokenSink for Sink {
             }
             Token::TagToken(tag) => {
                 let raw = match &*tag.name {
+                    // In an image, where nothing follows that belongs to it
+                    _ if tag.self_closing => {
+                        writer.start(&tag);
+                        return TokenSinkResult::Continue;
+                    }
                     "script" => RawKind::ScriptData,
                     "style" | "iframe" | "noembed" | "noframes" | "xmp" => {
                         RawKind::Rawtext
@@ -105,8 +108,11 @@ impl Writer {
             "a" => {
                 self.end_link();
                 self.link = attribute(tag, "href")
-                    .and_then(link_target)
+                    .and_then(|href| link_target(href, self.base.as_deref()))
                     .map(|target| (target, self.text.len()));
+            }
+            "base" if self.base.is_none() => {
+                self.base = attribute(tag, "href").map(without_spaces);
             }
             "img" => {
                 if let Some(description) = attribute(tag, "alt") {
@@ -179,13 +185,17 @@ impl Writer {
         }
     }
 
-    /// Write where a link leads, unless its text says so.
+    /// Write where a link leads, unless its text says so. Links that are only
+    /// an image have no text.
     fn end_link(&mut self) {
         let Some((target, start)) = self.link.take() else {
             return;
         };
         let text = self.text[start..].trim();
-        if !text.is_empty() && without_scheme(text) != without_scheme(&target) {
+        if text.is_empty() {
+            self.write(&target);
+            self.space = true;
+        } else if without_scheme(text) != without_scheme(&target) {
             self.text.push_str(&format!(" ({target})"));
         }
     }
@@ -199,14 +209,34 @@ fn attribute<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
         .map(|attribute| &*attribute.value)
 }
 
-/// Where a link leads, if that is a website or an address.
-fn link_target(href: &str) -> Option<String> {
-    let target = href.split_whitespace().collect::<String>();
-    let (scheme, _) = target.split_once(':')?;
-    ["http", "https", "mailto"]
-        .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
-        .then_some(target)
+/// Where a link leads, unless that is in the email itself or nowhere.
+fn link_target(href: &str, base: Option<&str>) -> Option<String> {
+    let target = without_spaces(href);
+    if target.is_empty() || target.starts_with('#') {
+        return None;
+    }
+    let is_scheme = |scheme: &str| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    match (target.split_once(':'), base) {
+        (Some((scheme, _)), _) if is_scheme(scheme) => {
+            let is_code = ["javascript", "data", "cid"]
+                .iter()
+                .any(|code| scheme.eq_ignore_ascii_case(code));
+            (!is_code).then_some(target)
+        }
+        (_, Some(base)) if !target.starts_with("//") => {
+            Some(format!("{target} on {base}"))
+        }
+        _ => Some(target),
+    }
+}
+
+fn without_spaces(href: &str) -> String {
+    href.split_whitespace().collect()
 }
 
 fn without_scheme(link: &str) -> &str {
@@ -219,7 +249,15 @@ fn without_scheme(link: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    const MAX_TIME: Duration = Duration::from_secs(2);
+
+    fn text_of(html: &str) -> String {
+        to_text(html, Instant::now() + MAX_TIME).0
+    }
 
     #[test]
     fn html_becomes_text() {
@@ -248,8 +286,9 @@ mod tests {
                 "a",
             ),
             ("a<style>never closed <p>b", "a"),
+            ("<svg><style/><title/></svg><p>a</p>", "a"),
         ] {
-            assert_eq!(to_text(html), text, "{html}");
+            assert_eq!(text_of(html), text, "{html}");
         }
     }
 
@@ -270,12 +309,21 @@ mod tests {
             ),
             ("<a href='#top'>a</a><a href='javascript:x'>b</a>", "ab"),
             (
+                "<a href='https://evil.example'>https://bank.example",
+                "https://bank.example (https://evil.example)",
+            ),
+            ("<a href='//evil.example'>a</a>", "a (//evil.example)"),
+            (
+                "<base href='https://evil.example'><a href='/x'>a</a>",
+                "a (/x on https://evil.example)",
+            ),
+            (
                 "<a href='https://a.b'><div><img alt='Open it'></div></a>c",
                 "Open it (https://a.b)\nc",
             ),
-            ("<a href='https://a.b'><img src='x'></a>c", "c"),
+            ("<a href='https://a.b'><img src='x'></a>c", "https://a.b c"),
         ] {
-            assert_eq!(to_text(html), text, "{html}");
+            assert_eq!(text_of(html), text, "{html}");
         }
     }
 
@@ -292,7 +340,7 @@ mod tests {
             "<!--".repeat(250_000),
         ] {
             let start = std::time::Instant::now();
-            to_text(&html);
+            text_of(&html);
             let elapsed = start.elapsed();
             assert!(elapsed < MAX_TIME * 2, "{elapsed:?} {}", &html[..20]);
         }

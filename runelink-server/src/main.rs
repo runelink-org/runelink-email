@@ -52,6 +52,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info"),
     )
+    // Its traces have passwords
+    .filter_module("async_imap", log::LevelFilter::Debug)
     .init();
 
     let config_path = std::env::var("RUNELINK_CONFIG")

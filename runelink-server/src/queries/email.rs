@@ -10,11 +10,11 @@ use runelink_types::{
     thread::ServerThreadId,
 };
 use sqlx::{PgConnection, PgExecutor, types::Json};
-use time::{Date, Duration, OffsetDateTime};
+use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
-    email::parse::Email,
+    email::parse::{Email, text_hash},
     error::{ApiError, ApiResult},
 };
 
@@ -25,6 +25,7 @@ pub struct Mailbox {
     pub server_id: ServerId,
     pub forum_channel_id: ServerChannelId,
     pub synced_since: Date,
+    pub imap_host: String,
 }
 
 pub async fn find_mailbox(
@@ -34,7 +35,7 @@ pub async fn find_mailbox(
     let mailbox = sqlx::query_as!(
         Mailbox,
         r#"
-        SELECT address, server_id, forum_channel_id, synced_since
+        SELECT address, server_id, forum_channel_id, synced_since, imap_host
         FROM mailboxes
         WHERE address = $1;
         "#,
@@ -52,14 +53,41 @@ pub async fn insert_mailbox(
     sqlx::query!(
         r#"
         INSERT INTO mailboxes (
-            address, server_id, forum_channel_id, synced_since
+            address, server_id, forum_channel_id, synced_since, imap_host
         )
-        VALUES ($1, $2, $3, $4);
+        VALUES ($1, $2, $3, $4, $5);
         "#,
         mailbox.address,
         mailbox.server_id.as_uuid(),
         mailbox.forum_channel_id.as_uuid(),
         mailbox.synced_since,
+        mailbox.imap_host,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Forget a mailbox's folders if it moved to another provider, since the UIDs
+/// there mean other emails.
+pub async fn update_imap_host(
+    executor: impl PgExecutor<'_>,
+    mailbox: &str,
+    imap_host: &str,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        WITH moved AS (
+            UPDATE mailboxes
+            SET imap_host = $2
+            WHERE address = $1 AND imap_host <> $2
+            RETURNING address
+        )
+        DELETE FROM email_folders
+        WHERE mailbox IN (SELECT address FROM moved);
+        "#,
+        mailbox,
+        imap_host,
     )
     .execute(executor)
     .await?;
@@ -277,14 +305,16 @@ pub async fn insert_email(
     sqlx::query!(
         r#"
         INSERT INTO emails (
-            id, mailbox, fingerprint, header_id, received_at, content
+            id, mailbox, fingerprint, header_id, text_hash, received_at,
+            content
         )
-        VALUES (gen_random_uuid(), $1, $2, $3, $4, $5)
+        VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6)
         ON CONFLICT (mailbox, fingerprint) DO NOTHING;
         "#,
         mailbox,
         fingerprint,
         email.header_id,
+        &text_hash(email),
         received_at,
         Json(email) as _,
     )
@@ -375,6 +405,114 @@ pub async fn get_chains(
     Ok(chains)
 }
 
+/// An email that was posted, though that wasn't recorded.
+pub struct InterruptedEmail {
+    pub id: Uuid,
+    pub email: Json<Email>,
+    pub message_id: MessageId,
+    pub thread_id: ServerThreadId,
+    /// The chain of the thread, unless that wasn't recorded either.
+    pub chain_id: Option<Uuid>,
+}
+
+pub async fn get_interrupted(
+    executor: impl PgExecutor<'_>,
+    mailbox: &str,
+) -> ApiResult<Vec<InterruptedEmail>> {
+    let emails = sqlx::query_as!(
+        InterruptedEmail,
+        r#"
+        SELECT e.id, e.content AS "email!: Json<Email>",
+            m.id AS message_id, t.id AS thread_id, c.id AS "chain_id?"
+        FROM emails e
+        JOIN messages m ON m.idempotency_key = e.id
+        JOIN server_threads t
+            ON t.text_channel_id = m.text_channel_id
+            OR t.starter_message_id = m.id
+        LEFT JOIN email_chains c ON c.thread_id = t.id
+        WHERE e.mailbox = $1 AND e.content IS NOT NULL;
+        "#,
+        mailbox,
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(emails)
+}
+
+/// The chain where an email was already posted that arrived twice.
+pub async fn find_first_arrival(
+    executor: impl PgExecutor<'_>,
+    mailbox: &str,
+    email: &Email,
+) -> ApiResult<Option<Uuid>> {
+    let chain_id = sqlx::query_scalar!(
+        r#"
+        SELECT chain_id AS "chain_id!"
+        FROM emails
+        WHERE mailbox = $1 AND header_id = $2 AND text_hash = $3
+            AND message_id IS NOT NULL AND chain_id IS NOT NULL
+        LIMIT 1;
+        "#,
+        mailbox,
+        email.header_id,
+        &text_hash(email),
+    )
+    .fetch_optional(executor)
+    .await?;
+    Ok(chain_id)
+}
+
+/// Let the message of an email that arrived twice stand for the other one,
+/// returning whether there is one.
+pub async fn give_message(
+    executor: impl PgExecutor<'_>,
+    email_id: Uuid,
+) -> ApiResult<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE emails other
+        SET message_id = given.message_id
+        FROM emails given
+        WHERE given.id = $1 AND given.message_id IS NOT NULL
+            AND other.id = (
+                SELECT id FROM emails o
+                WHERE o.chain_id = given.chain_id
+                    AND o.header_id = given.header_id
+                    AND o.text_hash = given.text_hash
+                    AND o.message_id IS NULL AND o.missing_since IS NULL
+                LIMIT 1
+            );
+        "#,
+        email_id,
+    )
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The texts of a chain's last emails, as they were posted.
+pub async fn get_texts(
+    executor: impl PgExecutor<'_>,
+    chain_id: Uuid,
+    limit: i64,
+) -> ApiResult<Vec<String>> {
+    let texts = sqlx::query_scalar!(
+        r#"
+        SELECT m.body AS "body!"
+        FROM emails e
+        JOIN messages m ON m.id = e.message_id
+        WHERE e.chain_id = $1 AND m.body IS NOT NULL
+        ORDER BY e.received_at DESC
+        LIMIT $2;
+        "#,
+        chain_id,
+        limit,
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(texts)
+}
+
 /// The message of a chain's email with this ID, and its text channel.
 pub async fn find_message(
     executor: impl PgExecutor<'_>,
@@ -399,28 +537,27 @@ pub async fn find_message(
 
 pub async fn insert_chain(
     executor: impl PgExecutor<'_>,
-    chain_id: Uuid,
     mailbox: &str,
     base_subject: &str,
     thread_id: ServerThreadId,
     related_chain_id: Option<Uuid>,
-) -> ApiResult<()> {
-    sqlx::query!(
+) -> ApiResult<Uuid> {
+    let chain_id = sqlx::query_scalar!(
         r#"
         INSERT INTO email_chains (
             id, mailbox, base_subject, thread_id, related_chain_id
         )
-        VALUES ($1, $2, $3, $4, $5);
+        VALUES (gen_random_uuid(), $1, $2, $3, $4)
+        RETURNING id;
         "#,
-        chain_id,
         mailbox,
         base_subject,
         thread_id.as_uuid(),
         related_chain_id,
     )
-    .execute(executor)
+    .fetch_one(executor)
     .await?;
-    Ok(())
+    Ok(chain_id)
 }
 
 /// Link chains, which turned out to have emails in common, to the oldest one,
@@ -444,12 +581,13 @@ pub async fn relate_chains(
     Ok(())
 }
 
-/// Record that an email was posted as a message of a chain.
+/// Record that an email was posted as a message of a chain, or that it was
+/// already.
 pub async fn update_posted(
     conn: &mut PgConnection,
     email_id: Uuid,
     chain_id: Uuid,
-    message_id: MessageId,
+    message_id: Option<MessageId>,
     header_ids: &[String],
 ) -> ApiResult<()> {
     sqlx::query!(
@@ -460,7 +598,7 @@ pub async fn update_posted(
         "#,
         email_id,
         chain_id,
-        message_id.as_uuid(),
+        message_id.map(|id| id.as_uuid()),
     )
     .execute(&mut *conn)
     .await?;
@@ -478,15 +616,17 @@ pub async fn update_posted(
     Ok(())
 }
 
-/// Note which emails no folder has a copy of any more.
+/// Note which emails no folder has a copy of any more, after a sync that
+/// started at `now`.
 pub async fn update_missing(
     executor: impl PgExecutor<'_>,
     mailbox: &str,
+    now: OffsetDateTime,
 ) -> ApiResult<()> {
     sqlx::query!(
         r#"
         UPDATE emails e
-        SET missing_since = CASE WHEN found.copy THEN NULL ELSE NOW() END
+        SET missing_since = CASE WHEN found.copy THEN NULL ELSE $2::TIMESTAMPTZ END
         FROM (
             SELECT id, EXISTS (
                 SELECT 1 FROM email_copies c WHERE c.email_id = emails.id
@@ -497,6 +637,7 @@ pub async fn update_missing(
         WHERE e.id = found.id AND found.copy = (e.missing_since IS NOT NULL);
         "#,
         mailbox,
+        now,
     )
     .execute(executor)
     .await?;
@@ -508,11 +649,11 @@ pub struct DeletedEmail {
     pub message: Option<(MessageId, TextChannelId)>,
 }
 
-/// Emails that have been missing for a while.
+/// Emails that have been missing since a time.
 pub async fn get_deleted(
     executor: impl PgExecutor<'_>,
     mailbox: &str,
-    missing_for: Duration,
+    since: OffsetDateTime,
 ) -> ApiResult<Vec<DeletedEmail>> {
     let rows = sqlx::query!(
         r#"
@@ -521,11 +662,11 @@ pub async fn get_deleted(
         FROM emails e
         LEFT JOIN messages m ON m.id = e.message_id AND m.deleted_at IS NULL
         WHERE e.mailbox = $1
-            AND e.missing_since <= NOW() - make_interval(secs => $2)
+            AND e.missing_since <= $2
         ORDER BY e.received_at;
         "#,
         mailbox,
-        missing_for.as_seconds_f64(),
+        since,
     )
     .fetch_all(executor)
     .await?;
@@ -551,22 +692,23 @@ pub async fn delete_email(
     Ok(())
 }
 
-/// Chains without emails, and the threads of those that nobody wrote in.
+/// Chains without emails that have no thread, or one that nobody wrote in.
 pub async fn get_empty_chains(
     executor: impl PgExecutor<'_>,
     mailbox: &str,
 ) -> ApiResult<Vec<(Uuid, Option<ServerThreadId>)>> {
     let rows = sqlx::query!(
         r#"
-        SELECT c.id, CASE WHEN NOT EXISTS (
-            SELECT 1 FROM messages m
-            WHERE m.text_channel_id = t.text_channel_id
-                AND m.deleted_at IS NULL
-        ) THEN t.id END AS empty_thread_id
+        SELECT c.id, t.id AS "thread_id?"
         FROM email_chains c
         LEFT JOIN server_threads t ON t.id = c.thread_id
         WHERE c.mailbox = $1
-            AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.chain_id = c.id);
+            AND NOT EXISTS (SELECT 1 FROM emails e WHERE e.chain_id = c.id)
+            AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.text_channel_id = t.text_channel_id
+                    AND m.deleted_at IS NULL
+            );
         "#,
         mailbox,
     )
@@ -574,7 +716,7 @@ pub async fn get_empty_chains(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|row| (row.id, row.empty_thread_id.map(Into::into)))
+        .map(|row| (row.id, row.thread_id.map(Into::into)))
         .collect())
 }
 
@@ -612,12 +754,12 @@ pub async fn get_chain_states(
             t.archived_at IS NOT NULL AS "archived!",
             t.metadata AS "metadata: Json<Metadata>",
             r.thread_id AS "related_thread_id: ServerThreadId",
-            copies.folders AS "folders!",
-            copies.unread AS "unread!"
+            COALESCE(copies.folders, '{}') AS "folders!",
+            COALESCE(copies.unread, 0) AS "unread!"
         FROM email_chains c
         JOIN server_threads t ON t.id = c.thread_id
         LEFT JOIN email_chains r ON r.id = c.related_chain_id
-        JOIN (
+        LEFT JOIN (
             SELECT chain_id,
                 array_agg(DISTINCT folder) AS folders,
                 count(DISTINCT email_id) FILTER (WHERE NOT email_seen) AS unread
@@ -629,7 +771,8 @@ pub async fn get_chain_states(
                 WHERE e.mailbox = $1
             ) p
             GROUP BY chain_id
-        ) copies ON copies.chain_id = c.id;
+        ) copies ON copies.chain_id = c.id
+        WHERE c.mailbox = $1;
         "#,
         mailbox,
     )

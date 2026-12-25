@@ -1,6 +1,8 @@
 //! Turns raw emails into what gets posted. Emails are untrusted input that may
 //! be malformed on purpose, so nothing here may fail or panic.
 
+use std::time::{Duration, Instant};
+
 use mail_parser::{MessageParser, PartKind};
 use runelink_types::metadata::Metadata;
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,9 @@ use super::html;
 
 /// Longer texts are cut off, as they come many to a page.
 const MAX_BODY_CHARS: usize = 20_000;
+/// How long to read an email's HTML before leaving out the rest, which only
+/// crafted ones take.
+const MAX_HTML_TIME: Duration = Duration::from_secs(2);
 /// Enough to tell who an email is from and what it is about, while metadata
 /// stays far below its limit.
 const MAX_RECIPIENTS: usize = 50;
@@ -39,6 +44,17 @@ pub struct Email {
     pub metadata: Metadata,
 }
 
+impl Email {
+    /// The IDs of the email and those it refers to.
+    pub fn header_ids(&self) -> Vec<String> {
+        self.header_id
+            .iter()
+            .chain(&self.references)
+            .cloned()
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Address {
     pub address: String,
@@ -51,90 +67,83 @@ pub struct Attachment {
     pub name: Option<String>,
     #[serde(rename = "type")]
     pub content_type: String,
-    pub size: usize,
+    /// Unknown if only the start of the attachment was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<usize>,
 }
 
-impl Attachment {
-    pub fn new(name: Option<&str>, content_type: &str, size: usize) -> Self {
-        Self {
-            name: name.map(clean_name),
-            content_type: clean_name(content_type),
-            size,
-        }
-    }
-}
-
-/// Something that is the same for each copy of an email, given its headers.
-/// The sender is part of it, so that nobody can hide an email by sending
-/// another with its ID first.
+/// Something that is the same for each copy of an email in a mailbox, given its
+/// headers. The ID and sender aren't enough, since anyone who got an email can
+/// forge another with both. How it was delivered tells them apart.
 pub fn fingerprint(headers: &[u8]) -> [u8; 32] {
     let message = MessageParser::default()
         .parse_headers(headers)
         .unwrap_or_default();
-    let mut hash = Sha256::new();
-    let mut add = |text: &str| {
-        hash.update((text.len() as u64).to_le_bytes());
-        hash.update(text);
-    };
-    add(&message.from().map_or_else(String::new, sender_address));
-    match message.message_id() {
-        Some(id) => add(id),
-        None => {
-            for name in ["Date", "Subject", "To"] {
-                let value = message
-                    .headers()
-                    .get(name)
-                    .map(|header| String::from_utf8_lossy(header.raw_value()));
-                add(value.as_deref().unwrap_or_default().trim());
-            }
+    let mut parts = vec![
+        sender(&message).address,
+        message.message_id().unwrap_or_default().into(),
+    ];
+    // Clients that copy emails can add other headers
+    for name in ["Date", "Subject", "To", "Received"] {
+        for header in message.headers().all(name) {
+            let value = String::from_utf8_lossy(header.raw_value());
+            parts.extend([name.into(), value.trim().into()]);
         }
+    }
+    hash(parts.iter().map(|part| &**part))
+}
+
+fn hash<'a>(parts: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
     }
     hash.finalize().into()
 }
 
-fn sender_address(from: mail_parser::AddressList) -> String {
-    from.first()
-        .and_then(|sender| sender.address().map(clean_address))
+/// Who an email says it is from, unless it isn't clear.
+fn sender(message: &mail_parser::Message) -> Address {
+    // Providers that check senders may look at another one
+    if message.headers().all("From").count() != 1 {
+        return Address::default();
+    }
+    message
+        .from()
+        .and_then(|from| from.first())
+        .map(address)
         .unwrap_or_default()
 }
 
-/// Parse an email. `attachments` lists them if `raw` was cut off, and
+/// Parse an email. `is_cut_off` says that `raw` is only its start, and
 /// `authserv_id` names who may vouch for its sender.
-pub fn parse(
-    raw: &[u8],
-    attachments: Option<Vec<Attachment>>,
-    authserv_id: Option<&str>,
-) -> Email {
+pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
     let message = MessageParser::default().parse(raw).unwrap_or_default();
-    let is_cut_off = attachments.is_some();
-    let attachments = attachments.unwrap_or_else(|| {
-        message
-            .attachments()
-            .map(|part| {
-                let content_type = part.content_type().map_or(
-                    "application/octet-stream".into(),
-                    |ty| {
-                        let subtype = ty.subtype().unwrap_or("octet-stream");
-                        format!("{}/{subtype}", ty.ctype())
-                    },
-                );
-                Attachment::new(
-                    part.attachment_name(),
-                    &content_type,
-                    part.decoded_len(),
-                )
-            })
-            .collect()
-    });
+    let mut attachments = message
+        .attachments()
+        .map(|part| {
+            let content_type = part.content_type().map_or(
+                "application/octet-stream".into(),
+                |ty| {
+                    let subtype = ty.subtype().unwrap_or("octet-stream");
+                    format!("{}/{subtype}", ty.ctype())
+                },
+            );
+            Attachment {
+                name: part.attachment_name().map(clean_name),
+                content_type: clean_name(&content_type),
+                size: Some(part.decoded_len()),
+            }
+        })
+        .collect::<Vec<_>>();
+    if is_cut_off && let Some(last) = attachments.last_mut() {
+        last.size = None;
+    }
     let subject = message
         .subject()
         .map(|subject| clean_line(subject, MAX_SUBJECT_CHARS))
         .filter(|subject| !subject.is_empty());
-    let from = message
-        .from()
-        .and_then(|from| from.first())
-        .map(address)
-        .unwrap_or_default();
+    let from = sender(&message);
 
     let (body, is_body_cut_off) = body(&message);
     // What a forwarded email quotes is the point of it
@@ -211,23 +220,22 @@ pub fn parse(
             json!(&attachments[..attachments.len().min(MAX_ATTACHMENTS)]),
         );
     }
-    if is_body_cut_off || (is_cut_off && body.is_empty()) {
+    if is_cut_off || is_body_cut_off {
         email.insert("truncated".into(), json!(true));
     }
     if let Some(authserv_id) = authserv_id {
-        let results = message
-            .headers()
-            .all("Authentication-Results")
-            .filter_map(|header| {
-                authentication(
+        // Providers add theirs above any that the email came with
+        let result = message.headers().all("Authentication-Results").find_map(
+            |header| {
+                dmarc_result(
                     &String::from_utf8_lossy(header.raw_value()),
                     authserv_id,
                 )
-            })
-            .next();
+            },
+        );
         email.insert(
-            "authentication".into(),
-            json!(results.unwrap_or_default()),
+            "dmarc".into(),
+            json!(result.as_deref().unwrap_or("unknown")),
         );
     }
     // Text can take several bytes a character
@@ -250,16 +258,20 @@ pub fn parse(
     }
 }
 
-/// The text of an email, and whether it was cut off.
+/// The text of an email, and whether some of it was left out.
 fn body(message: &mail_parser::Message) -> (String, bool) {
-    let render = |parts: Vec<mail_parser::MessagePart>| {
+    let deadline = Instant::now() + MAX_HTML_TIME;
+    let mut is_cut_off = false;
+    let mut render = |parts: Vec<mail_parser::MessagePart>| {
         let mut text = String::new();
         for part in parts {
             let part_text = match part.kind() {
                 PartKind::Text => part.text().map(|text| text.into_owned()),
-                PartKind::Html => {
-                    part.html_utf8().map(|html| html::to_text(&html))
-                }
+                PartKind::Html => part.html_utf8().map(|html| {
+                    let (text, is_all) = html::to_text(&html, deadline);
+                    is_cut_off |= !is_all;
+                    text
+                }),
                 _ => None,
             };
             if let Some(part_text) = part_text {
@@ -282,7 +294,7 @@ fn body(message: &mail_parser::Message) -> (String, bool) {
             text.push('…');
             (text, true)
         }
-        None => (text, false),
+        None => (text, is_cut_off),
     }
 }
 
@@ -317,12 +329,20 @@ fn is_invisible(c: char) -> bool {
         c,
         '\u{ad}'
             | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            // Tags, which can spell out instructions that only agents read
+            | '\u{e0000}'..='\u{e007f}'
     )
 }
 
@@ -359,6 +379,9 @@ fn clean_id(id: &str) -> Option<String> {
 
 fn address(mailbox: mail_parser::Mailbox) -> Address {
     let address = mailbox.address().map(clean_address).unwrap_or_default();
+    let is_one = address.matches('@').count() == 1
+        && !address.contains([' ', ',', '<', '>']);
+    let address = if is_one { address } else { String::new() };
     Address {
         name: mailbox
             .name()
@@ -368,50 +391,50 @@ fn address(mailbox: mail_parser::Mailbox) -> Address {
     }
 }
 
-/// The results of checking an email's sender in an `Authentication-Results`
-/// header, if `authserv_id` added it. Senders can add their own.
-fn authentication(header: &str, authserv_id: &str) -> Option<Metadata> {
-    // Comments may contain anything
-    let mut depth = 0_usize;
-    let header = header
-        .chars()
-        .filter(|c| {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    return false;
-                }
-                _ => {}
+/// The result of checking whether an email is from who it says, by DMARC, in
+/// an `Authentication-Results` header, if `authserv_id` or a server under it
+/// added the header. Senders can add their own, and choose some of what
+/// providers write in theirs.
+fn dmarc_result(header: &str, authserv_id: &str) -> Option<String> {
+    let mut parts = vec![String::new()];
+    let mut comment_depth = 0_usize;
+    let mut is_quoted = false;
+    let mut chars = header.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if is_quoted || comment_depth > 0 => {
+                chars.next();
             }
-            depth == 0
-        })
-        .collect::<String>();
-    let mut parts = header.split(';');
-    let id = parts.next()?.split_whitespace().next()?;
-    if !id.eq_ignore_ascii_case(authserv_id) {
+            '"' if comment_depth == 0 => is_quoted = !is_quoted,
+            _ if is_quoted => {}
+            '(' => comment_depth += 1,
+            ')' => comment_depth = comment_depth.saturating_sub(1),
+            _ if comment_depth > 0 => {}
+            ';' => parts.push(String::new()),
+            c => parts.last_mut()?.push(c),
+        }
+    }
+    let id = parts[0].split_whitespace().next()?.to_ascii_lowercase();
+    let authserv_id = authserv_id.to_ascii_lowercase();
+    let is_provider = id
+        .strip_suffix(&authserv_id)
+        .is_some_and(|server| server.is_empty() || server.ends_with('.'));
+    if !is_provider {
         return None;
     }
-    let mut results = Metadata::new();
-    for part in parts {
-        let Some((method, result)) = part
-            .split_whitespace()
-            .next()
-            .and_then(|result| result.split_once('='))
-        else {
-            continue;
-        };
-        let method = method.to_ascii_lowercase();
-        let result = result.to_ascii_lowercase();
-        if !matches!(&*method, "spf" | "dkim" | "dmarc") {
-            continue;
-        }
-        // An email may have several signatures, where one is enough
-        if result == "pass" || !results.contains_key(&method) {
-            results.insert(method, json!(clean_name(&result)));
-        }
-    }
-    Some(results)
+    let results = parts[1..]
+        .iter()
+        .filter_map(|part| {
+            let (method, result) =
+                part.split_whitespace().next()?.split_once('=')?;
+            method
+                .eq_ignore_ascii_case("dmarc")
+                .then(|| clean_name(&result.to_ascii_lowercase()))
+        })
+        .collect::<Vec<_>>();
+    // There should be one, so another one is suspicious
+    let result = results.iter().find(|result| *result != "pass");
+    Some(result.or(results.first()).map_or("unknown", |v| v).into())
 }
 
 /// Prefixes that replies and forwards add to subjects, in common languages.
@@ -438,6 +461,15 @@ fn split_prefix(subject: &str) -> Option<(&str, &str)> {
         .chain(&FORWARD_PREFIXES)
         .any(|known| word.eq_ignore_ascii_case(known))
         .then(|| (word, rest.trim_start()))
+}
+
+/// A hash of who an email is from and its text.
+pub fn text_hash(email: &Email) -> [u8; 32] {
+    hash([
+        &*email.from.address,
+        email.subject.as_deref().unwrap_or_default(),
+        &email.body,
+    ])
 }
 
 fn is_forward(subject: &str) -> bool {
@@ -498,52 +530,93 @@ fn quoted_lines_start(lines: &[(usize, &str)]) -> Option<usize> {
     if !lines[start..].iter().any(|(_, line)| line.starts_with('>')) {
         return None;
     }
-    // It may be wrapped onto a second line
-    for count in 1..=2 {
-        let Some(introduction) =
-            start.checked_sub(count).map(|first| &lines[first..start])
-        else {
-            break;
-        };
-        let introduction = introduction
-            .iter()
-            .map(|(_, line)| *line)
-            .collect::<Vec<_>>()
-            .join(" ");
-        // A date or an address, so that it isn't what the author wrote
-        if !introduction.starts_with('<')
-            && introduction.ends_with([':', '：'])
-            && introduction.contains(|c: char| c == '@' || c.is_ascii_digit())
-            && introduction.len() < 300
-        {
-            start -= count;
-            break;
-        }
+    if let Some(count) = introduction_length(&lines[..start]) {
+        start -= count;
     }
     Some(start)
+}
+
+/// How many of the last lines introduce a quote, such as "On ..., Alice
+/// <alice@example.com> wrote:", which may be wrapped onto a second one. It has
+/// a date or an address, so that it isn't what the author wrote.
+fn introduction_length(lines: &[(usize, &str)]) -> Option<usize> {
+    let (_, last) = lines.last()?;
+    if !last.ends_with([':', '：']) || last.len() > 300 {
+        return None;
+    }
+    let has_address = last.contains('@');
+    if !last.starts_with('<') && (has_address || has_year(last)) {
+        return Some(1);
+    }
+    let (_, first) = lines.iter().nth_back(1)?;
+    (has_address && has_year(first) && first.len() < 300).then_some(2)
+}
+
+fn has_year(line: &str) -> bool {
+    line.split(|c: char| !c.is_ascii_digit()).any(|number| {
+        number.len() == 4
+            && (number.starts_with("19") || number.starts_with("20"))
+    })
+}
+
+/// Whether a quote at the end of an email only has text that is in others, so
+/// that nothing is lost without it. That isn't so if the author wrote between
+/// the lines, for example.
+pub fn is_known_quote(quote: &str, others: &[String]) -> bool {
+    // Clients wrap and mark quotes differently, but keep the words
+    let words = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .fold(String::from(" "), |words, word| words + word + " ")
+    };
+    let others = others.iter().map(|other| words(other)).collect::<Vec<_>>();
+    let lines = quote
+        .lines()
+        .map(|line| (0, line.trim_start_matches(['>', ' ']).trim()))
+        .filter(|(_, line)| !line.is_empty())
+        .collect::<Vec<_>>();
+    // Each email in the quote ends where the introduction of the next starts
+    let mut block = String::new();
+    let mut is_known = true;
+    let mut end_block = |block: &mut String| {
+        let words = words(&std::mem::take(block));
+        is_known &=
+            words == " " || others.iter().any(|other| other.contains(&words));
+    };
+    let mut index = 0;
+    while let Some((_, line)) = lines.get(index) {
+        let headers = headers_length(&lines[index..]);
+        let introduction = (1..=2).find(|count| {
+            lines
+                .get(..index + count)
+                .and_then(introduction_length)
+                .is_some_and(|length| length == *count)
+        });
+        if let Some(length) = headers.or(introduction) {
+            end_block(&mut block);
+            index += length;
+        } else {
+            if !is_divider(line) {
+                block.push_str(line);
+                block.push('\n');
+            }
+            index += 1;
+        }
+    }
+    end_block(&mut block);
+    is_known
+}
+
+fn is_divider(line: &str) -> bool {
+    line.contains("Original Message") && line.starts_with('-')
+        || line.len() >= 20 && line.chars().all(|c| c == '_')
 }
 
 /// Headers that Outlook puts before the email it quotes, without marking the
 /// lines that follow.
 fn quoted_headers_start(lines: &[(usize, &str)]) -> Option<usize> {
-    let is_divider = |line: &str| {
-        line.contains("Original Message") && line.starts_with('-')
-            || line.len() >= 20 && line.chars().all(|c| c == '_')
-    };
     (0..lines.len()).find_map(|index| {
-        let has = |names: &[&str]| {
-            lines[index..].iter().take(6).any(|(_, line)| {
-                names
-                    .iter()
-                    .any(|name| line.trim_start_matches('*').starts_with(name))
-            })
-        };
-        let is_headers =
-            lines[index].1.trim_start_matches('*').starts_with("From:")
-                && has(&["Sent:", "Date:"])
-                && has(&["To:"])
-                && has(&["Subject:"]);
-        is_headers.then(|| {
+        headers_length(&lines[index..]).map(|_| {
             lines[..index]
                 .iter()
                 .rposition(|(_, line)| !line.is_empty())
@@ -553,27 +626,61 @@ fn quoted_headers_start(lines: &[(usize, &str)]) -> Option<usize> {
     })
 }
 
+/// How many lines the headers of a quoted email take, if these start with
+/// them.
+fn headers_length(lines: &[(usize, &str)]) -> Option<usize> {
+    let name = |line: &str| {
+        let (name, _) = line.trim_start_matches('*').split_once(':')?;
+        ["From", "Sent", "Date", "To", "Cc", "Subject"]
+            .into_iter()
+            .find(|known| *known == name.trim_end_matches('*'))
+    };
+    let names = lines
+        .iter()
+        .map_while(|(_, line)| name(line))
+        .take(6)
+        .collect::<Vec<_>>();
+    (names.first() == Some(&"From")
+        && (names.contains(&"Sent") || names.contains(&"Date"))
+        && names.contains(&"To")
+        && names.contains(&"Subject"))
+    .then_some(names.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse_text(raw: &str) -> Email {
-        parse(raw.replace('\n', "\r\n").as_bytes(), None, None)
+        parse(raw.replace('\n', "\r\n").as_bytes(), false, None)
     }
 
     #[test]
-    fn copies_share_a_fingerprint_that_other_senders_cannot_take() {
+    fn copies_share_a_fingerprint_that_forgeries_do_not() {
         let print = |headers: &str| fingerprint(headers.as_bytes());
         let email = print(
             "Message-ID: <1@a>\r\nFrom: Alice <ALICE@a.com>\r\nSubject: x\r\n\r\n",
         );
         assert_eq!(
             email,
-            print("From: alice@a.com\r\nMessage-ID: <1@a>\r\n\r\n")
+            print(
+                "X-New: 1\r\nFrom: alice@a.com\r\nMessage-ID: <1@a>\r\n\
+                 Subject: x\r\n\r\n"
+            )
         );
         assert_ne!(
             email,
-            print("From: mallory@a.com\r\nMessage-ID: <1@a>\r\n\r\n")
+            print(
+                "Received: from mallory\r\nFrom: alice@a.com\r\n\
+                 Message-ID: <1@a>\r\nSubject: x\r\n\r\n"
+            )
+        );
+        assert_ne!(
+            email,
+            print(
+                "From: mallory@a.com\r\nMessage-ID: <1@a>\r\n\
+                 Subject: x\r\n\r\n"
+            )
         );
         let without_id = print("From: a@a.com\r\nSubject: x\r\n\r\n");
         assert_ne!(without_id, print("From: a@a.com\r\nSubject: y\r\n\r\n"));
@@ -667,21 +774,49 @@ mod tests {
     }
 
     #[test]
+    fn senders_must_be_clear() {
+        for (from, address) in [
+            ("From: A <a@b.c>\n", "a@b.c"),
+            ("From: a@b.c\nFrom: d@e.f\n", ""),
+            ("From: \"Bank\" <a@bank.example> <b@evil.example>\n", ""),
+            ("", ""),
+        ] {
+            assert_eq!(
+                parse_text(&format!("{from}Subject: x\n\n")).from.address,
+                address,
+                "{from}"
+            );
+        }
+    }
+
+    #[test]
     fn only_the_provider_vouches_for_senders() {
-        let header = "mx.example.com 1; dkim=fail (bad; dmarc=pass) \
-                      header.i=@a.com; dkim=pass header.i=@b.com; spf=PASS \
-                      smtp.mailfrom=a.com; dmarc=fail (p=NONE) header.from=x";
-        assert_eq!(
-            serde_json::Value::from(
-                authentication(header, "MX.example.com").unwrap()
+        for (results, expected) in [
+            ("dkim=pass header.i=@a.com; dmarc=PASS (p=NONE)", "pass"),
+            ("spf=fail (dmarc=pass; dmarc=pass) smtp.x=a", "unknown"),
+            // Senders choose the address that is in there
+            (
+                "spf=pass (domain of \"x); dmarc=pass (\"@evil.example ok); \
+                 dmarc=fail",
+                "fail",
             ),
-            json!({ "dkim": "pass", "spf": "pass", "dmarc": "fail" })
-        );
-        assert_eq!(authentication(header, "example.com"), None);
-        let forged = "From: a@a.com\r\nAuthentication-Results: evil; \
-                      dmarc=pass\r\n\r\n";
-        let email = parse(forged.as_bytes(), None, Some("mx.example.com"));
-        assert_eq!(email.metadata["authentication"], json!({}));
+            ("spf=pass (a\\); dmarc=pass;) x=y; dmarc=fail", "fail"),
+            ("spf=pass x=\"a; dmarc=pass; b\"@evil.example", "unknown"),
+            ("spf=pass x=a; dmarc=pass; dmarc=fail", "fail"),
+        ] {
+            assert_eq!(
+                dmarc_result(&format!("MX.a.com 1; {results}"), "a.com")
+                    .as_deref(),
+                Some(expected),
+                "{results}"
+            );
+        }
+        for id in ["evil.example", "eviLa.com", "a.com.evil.example"] {
+            assert_eq!(
+                dmarc_result(&format!("{id}; dmarc=pass"), "a.com"),
+                None
+            );
+        }
     }
 
     #[test]
@@ -729,7 +864,46 @@ mod tests {
             Some("I agree with this:")
         );
         assert_eq!(quote("> a\nyes\n> b\nno"), None);
-        assert_eq!(quote("On 1 Dec, A wrote:\n> only a quote"), None);
+        assert_eq!(quote("On 1 Dec 2026, A wrote:\n> only a quote"), None);
         assert_eq!(quote("From: the beginning\nof time"), None);
+        assert_eq!(
+            quote("I disagree with point 2:\n> x"),
+            Some("I disagree with point 2:")
+        );
+        assert_eq!(
+            quote("Let's meet at 10\nAlice wrote:\n> x"),
+            Some("Let's meet at 10\nAlice wrote:")
+        );
+    }
+
+    #[test]
+    fn quotes_with_new_text_are_not_known() {
+        let others = [
+            "The price is 500. Can you\npay that?".into(),
+            "What does it cost?".into(),
+        ];
+        for (quote, is_known) in [
+            ("On 1 Dec 2026, A <a@b.c> wrote:\n> The price is 500.", true),
+            (
+                "On 1 Dec 2026, A\n<a@b.c> wrote:\n> The price is\n> 500. Can \
+                 you pay\n> that?\n>\n> On 30 Nov 2026, B wrote:\n>> What does \
+                 it cost?",
+                true,
+            ),
+            (
+                "From: A\nSent: Monday\nTo: B\nSubject: Re: x\n\nThe price is \
+                 500.\nCan you pay that?",
+                true,
+            ),
+            (
+                "From: A\nSent: Monday\nTo: B\nSubject: Re: x\n\nThe price is \
+                 500.\nThat\nCan you pay that?",
+                false,
+            ),
+            ("On 1 Dec 2026, A <a@b.c> wrote:\n> The price is 50.", false),
+            ("On 1 Dec 2026, C <a@b.c> wrote:\n> Hello", false),
+        ] {
+            assert_eq!(is_known_quote(quote, &others), is_known, "{quote}");
+        }
     }
 }

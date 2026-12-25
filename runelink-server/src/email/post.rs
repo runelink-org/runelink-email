@@ -1,7 +1,6 @@
 //! Posts stored emails, and keeps the posts as the mailbox has them.
 
 use runelink_types::{
-    channel::TextChannelId,
     message::{MessageId, NewMessage},
     metadata::Metadata,
     thread::{NewServerThread, ServerThreadUpdate},
@@ -28,12 +27,20 @@ use crate::{
 /// How many emails to read from the database at once.
 const BATCH: i64 = 100;
 
-/// How long an email must be in no folder to count as deleted. It may only be
-/// moving to a folder that was already checked.
+/// How much earlier an email must have been in no folder already to count as
+/// deleted. It may only be moving to a folder that was already checked.
 const MISSING_FOR: time::Duration = time::Duration::seconds(30);
+
+/// How long to wait for the copy among the sent emails of one that the mailbox
+/// got from its own address.
+const SENT_DELAY: time::Duration = time::Duration::minutes(3);
+
+/// How many of a chain's last emails to look for a quote in.
+const QUOTABLE_EMAILS: i64 = 50;
 
 impl Syncer {
     pub(super) async fn post(&self, folders: &[Folder]) -> EmailResult<()> {
+        self.record_interrupted().await?;
         let sent_folders = names_of(folders, FolderKind::Sent);
         let mut after: Option<(OffsetDateTime, Uuid)> = None;
         loop {
@@ -63,9 +70,42 @@ impl Syncer {
         Ok(())
     }
 
-    /// Post an email as a message of its chain's post, or as a new post. If
-    /// this is interrupted, doing it again finds the message by its
-    /// idempotency key.
+    /// Record emails that were posted before this was interrupted, so that
+    /// others of their chains go to the same post.
+    async fn record_interrupted(&self) -> ApiResult<()> {
+        let pool = &*self.state.db_pool;
+        let address = &self.mailbox.address;
+        for posted in queries::email::get_interrupted(pool, address).await? {
+            let Json(email) = &posted.email;
+            let mut tx = pool.begin().await?;
+            let chain_id = match posted.chain_id {
+                Some(chain_id) => chain_id,
+                None => {
+                    let subject = email.subject.as_deref().unwrap_or_default();
+                    queries::email::insert_chain(
+                        &mut *tx,
+                        address,
+                        &parse::base_subject(subject),
+                        posted.thread_id,
+                        None,
+                    )
+                    .await?
+                }
+            };
+            queries::email::update_posted(
+                &mut tx,
+                posted.id,
+                chain_id,
+                Some(posted.message_id),
+                &email.header_ids(),
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
+    /// Post an email as a message of its chain's post, or as a new post.
     async fn post_email(&self, pending: PendingEmail) -> ApiResult<()> {
         let PendingEmail {
             id,
@@ -75,18 +115,38 @@ impl Syncer {
         } = pending;
         let pool = &*self.state.db_pool;
         let mailbox = &self.mailbox;
+        // Its copy among the sent emails may be saved after others arrive
+        if !sent
+            && email.from.address == mailbox.address
+            && OffsetDateTime::now_utc() - received_at < SENT_DELAY
+        {
+            return Ok(());
+        }
+        if !sent
+            && let Some(chain_id) = queries::email::find_first_arrival(
+                pool,
+                &mailbox.address,
+                &email,
+            )
+            .await?
+        {
+            let mut conn = pool.acquire().await?;
+            return queries::email::update_posted(
+                &mut conn,
+                id,
+                chain_id,
+                None,
+                &[],
+            )
+            .await;
+        }
         let author = if sent {
             email.metadata.insert("sent".into(), json!(true));
             self.owner.clone()
         } else {
             self.sender(&email.from).await?
         };
-        let header_ids = email
-            .header_id
-            .iter()
-            .chain(&email.references)
-            .cloned()
-            .collect::<Vec<_>>();
+        let header_ids = email.header_ids();
         let chains =
             queries::email::get_chains(pool, &mailbox.address, &header_ids)
                 .await?;
@@ -130,11 +190,9 @@ impl Syncer {
             let message = created.starter_message.ok_or_else(|| {
                 ApiError::Internal("The post has no starter message".into())
             })?;
-            let chain_id = Uuid::new_v4();
             let mut tx = pool.begin().await?;
-            queries::email::insert_chain(
+            let chain_id = queries::email::insert_chain(
                 &mut *tx,
-                chain_id,
                 &mailbox.address,
                 &base_subject,
                 created.thread.id,
@@ -145,7 +203,7 @@ impl Syncer {
                 &mut tx,
                 id,
                 chain_id,
-                message.id,
+                Some(message.id),
                 &header_ids,
             )
             .await?;
@@ -153,7 +211,6 @@ impl Syncer {
             return Ok(());
         };
 
-        // The email it replies to is the one it most likely quotes
         let parent = match email.references.first() {
             Some(parent) => {
                 queries::email::find_message(pool, chain.id, parent).await?
@@ -164,11 +221,28 @@ impl Syncer {
             // The starter message is in the forum's text channel
             .filter(|(_, channel)| *channel == chain.text_channel_id)
             .map(|(message_id, _)| message_id);
-        let message =
-            new_message(id, author, email, reply_to, parent.is_some());
+        let quote = email.quote_start.and_then(|start| email.body.get(start..));
+        let is_quote_known = match quote {
+            Some(quote) => {
+                let texts =
+                    queries::email::get_texts(pool, chain.id, QUOTABLE_EMAILS)
+                        .await?;
+                parse::is_known_quote(quote, &texts)
+            }
+            None => false,
+        };
+        let message = new_message(id, author, email, reply_to, is_quote_known);
         let message_id = self
-            .import_message(chain.text_channel_id, message, received_at)
-            .await?;
+            .state
+            .actors
+            .import_message(
+                chain.text_channel_id,
+                message,
+                Some(received_at),
+                Authorization::host(),
+            )
+            .await?
+            .id;
         let mut tx = pool.begin().await?;
         queries::email::relate_chains(
             &mut *tx,
@@ -183,35 +257,12 @@ impl Syncer {
             &mut tx,
             id,
             chain.id,
-            message_id,
+            Some(message_id),
             &header_ids,
         )
         .await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    async fn import_message(
-        &self,
-        text_channel_id: TextChannelId,
-        message: NewMessage,
-        received_at: OffsetDateTime,
-    ) -> ApiResult<MessageId> {
-        let imported = self
-            .state
-            .actors
-            .import_message(
-                text_channel_id,
-                message,
-                Some(received_at),
-                Authorization::host(),
-            )
-            .await;
-        match imported {
-            Ok(message) => Ok(message.id),
-            Err(ApiError::DuplicateMessage(message_ref)) => Ok(message_ref.id),
-            Err(error) => Err(error),
-        }
     }
 
     /// The user that stands for whoever an email is from.
@@ -229,7 +280,7 @@ impl Syncer {
             let user_ref = create_user(
                 &self.state,
                 &from.address,
-                &display_names(address, from.name.as_deref()),
+                &self.display_names(address, from.name.as_deref()),
             )
             .await?;
             let sender = queries::email::Sender {
@@ -250,7 +301,7 @@ impl Syncer {
             set_display_name(
                 &self.state,
                 &user_ref,
-                &display_names(address, None),
+                &self.display_names(address, None),
             )
             .await?;
             let sender = queries::email::Sender {
@@ -263,15 +314,45 @@ impl Syncer {
         Ok(user_ref)
     }
 
+    /// The display names for a sender, best first. They always show the
+    /// address, since anyone can send an email with any name.
+    fn display_names(&self, address: &str, name: Option<&str>) -> Vec<String> {
+        if address == self.mailbox.address {
+            return vec![
+                format!("Unverified: {address}"),
+                "Unverified sender".into(),
+            ];
+        }
+        let mut names = name
+            // Which would look like the address
+            .filter(|name| !name.contains(['@', '＠', '﹫']))
+            .map(|name| format!("{name} ({address})"))
+            .into_iter()
+            .collect::<Vec<_>>();
+        names.push(address.into());
+        // The end shows who it is really from
+        let end = address.chars().rev().take(60).collect::<Vec<_>>();
+        names.push(format!("…{}", end.into_iter().rev().collect::<String>()));
+        names.push("Unknown sender".into());
+        names
+    }
+
     /// Delete the messages of emails that were deleted, and the posts that
     /// nothing is left of.
     async fn delete_missing(&self) -> ApiResult<()> {
         let pool = &*self.state.db_pool;
         let address = &self.mailbox.address;
+        // Posting may take long, so this goes by when the folders were read
+        let Some(synced_at) = self.synced_at else {
+            return Ok(());
+        };
         for email in
-            queries::email::get_deleted(pool, address, MISSING_FOR).await?
+            queries::email::get_deleted(pool, address, synced_at - MISSING_FOR)
+                .await?
         {
-            if let Some((message_id, text_channel_id)) = email.message {
+            if let Some((message_id, text_channel_id)) = email.message
+                && !queries::email::give_message(pool, email.id).await?
+            {
                 self.state
                     .actors
                     .delete_message(
@@ -283,19 +364,18 @@ impl Syncer {
             }
             queries::email::delete_email(pool, email.id).await?;
         }
-        for (chain_id, empty_thread_id) in
+        for (chain_id, thread_id) in
             queries::email::get_empty_chains(pool, address).await?
         {
-            // Members may have written notes in it, which stay
-            if let Some(thread_id) = empty_thread_id {
-                self.state
+            // Posts that members wrote notes in stay
+            if let Some(thread_id) = thread_id
+                && !self
+                    .state
                     .actors
-                    .delete_thread(
-                        self.mailbox.server_id,
-                        thread_id,
-                        Authorization::host(),
-                    )
-                    .await?;
+                    .delete_empty_thread(self.mailbox.server_id, thread_id)
+                    .await?
+            {
+                continue;
             }
             queries::email::delete_chain(pool, chain_id).await?;
         }
@@ -357,7 +437,12 @@ impl Syncer {
             match updated {
                 // It just changed, so this waits until the next time
                 Ok(_) | Err(ApiError::Conflict(_) | ApiError::NotFound) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    log::error!(
+                        "Failed to update post {}: {error}",
+                        chain.thread_id
+                    );
+                }
             }
         }
         Ok(())
@@ -394,21 +479,4 @@ fn new_message(
         metadata: Some(metadata),
         idempotency_key: Some(id.into()),
     }
-}
-
-/// The display names for a sender, best first. They always show the address,
-/// since anyone can send an email with any name.
-fn display_names(address: &str, name: Option<&str>) -> Vec<String> {
-    let mut names = name
-        // Which would look like the address
-        .filter(|name| !name.contains('@'))
-        .map(|name| format!("{name} ({address})"))
-        .into_iter()
-        .collect::<Vec<_>>();
-    names.push(address.into());
-    // The end shows who it is really from
-    let end = address.chars().rev().take(60).collect::<Vec<_>>();
-    names.push(format!("…{}", end.into_iter().rev().collect::<String>()));
-    names.push("Unknown sender".into());
-    names
 }

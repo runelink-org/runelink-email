@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT chain_id AS \"chain_id!\"\n        FROM emails\n        WHERE mailbox = $1 AND header_id = $2 AND text_hash = $3\n            AND message_id IS NOT NULL AND chain_id IS NOT NULL\n        LIMIT 1;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "chain_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "emails",
+            "name": "chain_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "9533a1fc20b03e57d37d09a192b0dd70d3be692422ff878735eabe31761976b7"
+}

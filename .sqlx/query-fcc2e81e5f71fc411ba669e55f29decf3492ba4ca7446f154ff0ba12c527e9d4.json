@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE emails other\n        SET message_id = given.message_id\n        FROM emails given\n        WHERE given.id = $1 AND given.message_id IS NOT NULL\n            AND other.id = (\n                SELECT id FROM emails o\n                WHERE o.chain_id = given.chain_id\n                    AND o.header_id = given.header_id\n                    AND o.text_hash = given.text_hash\n                    AND o.message_id IS NULL AND o.missing_since IS NULL\n                LIMIT 1\n            );\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fcc2e81e5f71fc411ba669e55f29decf3492ba4ca7446f154ff0ba12c527e9d4"
+}

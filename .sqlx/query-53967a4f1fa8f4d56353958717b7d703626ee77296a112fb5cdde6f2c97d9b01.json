@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT address, server_id, forum_channel_id, synced_since\n        FROM mailboxes\n        WHERE address = $1;\n        ",
+  "query": "\n        SELECT address, server_id, forum_channel_id, synced_since, imap_host\n        FROM mailboxes\n        WHERE address = $1;\n        ",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "synced_since"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "imap_host",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mailboxes",
+            "name": "imap_host"
+          }
+        }
       }
     ],
     "parameters": {
@@ -57,8 +68,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "dd763716c7e62dda68483153d8adc7cf4ebf5959cb6267900bacb0c67a87a90c"
+  "hash": "53967a4f1fa8f4d56353958717b7d703626ee77296a112fb5cdde6f2c97d9b01"
 }

@@ -7,7 +7,9 @@ CREATE TABLE mailboxes (
         REFERENCES server_channels (id) ON DELETE CASCADE,
     -- Emails that arrived earlier are left alone. This stays the same as time
     -- passes, so an email that was synced never leaves the range.
-    synced_since DATE NOT NULL
+    synced_since DATE NOT NULL,
+    -- Where the UIDs of its emails are from
+    imap_host TEXT NOT NULL
 );
 
 -- Users that stand for the addresses that emails came from. Their names end
@@ -61,10 +63,14 @@ CREATE TABLE emails (
     -- A hash that is the same for each copy of the email
     fingerprint BYTEA NOT NULL,
     header_id TEXT,
+    -- A hash of who it is from and its text, to find an email that arrived
+    -- twice, such as directly and through a list
+    text_hash BYTEA NOT NULL,
     received_at TIMESTAMPTZ NOT NULL,
     -- What to post, until it is
     content JSONB,
     chain_id UUID REFERENCES email_chains (id) ON DELETE CASCADE,
+    -- Null for one that arrived twice, except the first
     message_id UUID REFERENCES messages (id) ON DELETE SET NULL,
     -- When no folder had a copy of it any more. It may be moving to another.
     missing_since TIMESTAMPTZ,
@@ -73,6 +79,7 @@ CREATE TABLE emails (
 
 CREATE INDEX idx_emails_chain_id ON emails (chain_id);
 CREATE INDEX idx_emails_message_id ON emails (message_id);
+CREATE INDEX idx_emails_header_id ON emails (mailbox, header_id);
 CREATE INDEX idx_emails_pending
     ON emails (mailbox, received_at) WHERE content IS NOT NULL;
 
