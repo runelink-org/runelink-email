@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO email_senders (mailbox, address, user_name, display_name)\n        VALUES ($1, $2, $3, $4)\n        ON CONFLICT (mailbox, address) DO UPDATE\n        SET display_name = EXCLUDED.display_name;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb616fb45c3f8f67dae4299eed500c22884ab837f12bf6926c9526a63af87489"
+}

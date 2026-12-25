@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO emails (\n            id, mailbox, fingerprint, header_id, received_at, content\n        )\n        VALUES (gen_random_uuid(), $1, $2, $3, $4, $5)\n        ON CONFLICT (mailbox, fingerprint) DO NOTHING;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea",
+        "Text",
+        "Timestamptz",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9a10d870adbf28981ebf6f28a9fe154eb57de0105b09c8c8e9d26e96469d3185"
+}

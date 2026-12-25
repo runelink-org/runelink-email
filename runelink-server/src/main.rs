@@ -23,6 +23,7 @@ mod capabilities;
 mod channel_tree;
 mod config;
 mod db;
+mod email;
 mod error;
 mod ids;
 mod jwks_resolver;
@@ -117,6 +118,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log::info!("Migrations are up to date for {}.", config.public_host());
 
         tokio::spawn(auth_service::run_expiry(app_state.clone()));
+        for mailbox in &config.mailboxes {
+            tokio::spawn(email::run(app_state.clone(), mailbox.clone()));
+        }
 
         let app = api::router().with_state(app_state);
 

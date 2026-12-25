@@ -94,6 +94,8 @@ pub(super) enum ServerOp {
         channel_id: ServerChannelId,
         new_thread: Box<NewServerThread>,
         creator: UserRef,
+        /// When the starter message of a post was sent, if it was before.
+        sent_at: Option<OffsetDateTime>,
     },
     UpdateThread {
         thread_id: ServerThreadId,
@@ -493,6 +495,7 @@ async fn apply(
             channel_id,
             new_thread,
             creator,
+            sent_at,
         } => {
             create_thread(
                 ctx,
@@ -501,6 +504,7 @@ async fn apply(
                 channel_id,
                 *new_thread,
                 creator,
+                sent_at,
             )
             .await
         }
@@ -556,9 +560,13 @@ async fn apply(
             )
             .with_change(Change::RemoveTextChannel(text_channel_id));
             if let Some((forum_text_channel_id, message_id)) = post {
-                let now =
-                    channel::next_time(&mut *conn, forum_text_channel_id, None)
-                        .await?;
+                let now = channel::next_time(
+                    &mut *conn,
+                    forum_text_channel_id,
+                    None,
+                    None,
+                )
+                .await?;
                 let message = queries::messages::delete(
                     conn,
                     host,
@@ -586,6 +594,7 @@ async fn create_thread(
     channel_id: ServerChannelId,
     new_thread: NewServerThread,
     creator: UserRef,
+    sent_at: Option<OffsetDateTime>,
 ) -> ApiResult<Outcome<ServerOutput>> {
     let host = ctx.config.public_host();
     let parent = queries::channels::get_by_id(&mut *conn, host, channel_id)
@@ -602,12 +611,12 @@ async fn create_thread(
         ServerChannelContent::Forum { text_channel_id } => {
             return create_post(
                 ctx,
-                server_id,
                 conn,
-                channel_id,
+                &parent,
                 text_channel_id,
                 new_thread,
                 creator,
+                sent_at,
             )
             .await;
         }
@@ -665,6 +674,7 @@ async fn create_thread(
         channel_id,
         &new_thread,
         &creator,
+        db::now(),
     )
     .await?;
     let first_message = match &new_thread.first_message {
@@ -752,12 +762,12 @@ async fn insert_sent_with_thread(
 /// forums, so the starter's time is chosen here, as they choose theirs.
 async fn create_post(
     ctx: &ActorCtx,
-    server_id: ServerId,
     conn: &mut PgConnection,
-    channel_id: ServerChannelId,
+    forum: &ServerChannel,
     forum_text_channel_id: TextChannelId,
     new_thread: NewServerThread,
     creator: UserRef,
+    sent_at: Option<OffsetDateTime>,
 ) -> ApiResult<Outcome<ServerOutput>> {
     let host = ctx.config.public_host();
     let Some(starter) = &new_thread.starter_message else {
@@ -793,7 +803,8 @@ async fn create_post(
         ))));
     }
     let now =
-        channel::next_time(&mut *conn, forum_text_channel_id, None).await?;
+        channel::next_time(&mut *conn, forum_text_channel_id, None, sent_at)
+            .await?;
     let starter_message = insert_sent_with_thread(
         &mut *conn,
         host,
@@ -808,10 +819,11 @@ async fn create_post(
     };
     let (thread_id, text_channel_id) = queries::threads::insert(
         &mut *conn,
-        server_id,
-        channel_id,
+        forum.server_id,
+        forum.id,
         &new_thread,
         &creator,
+        starter_message.created_at,
     )
     .await?;
     let thread =
@@ -820,7 +832,7 @@ async fn create_post(
     let starter_message =
         queries::messages::get_by_id(&mut *conn, host, starter_message.id)
             .await?;
-    let owner = TextChannelOwner::Server(server_id);
+    let owner = TextChannelOwner::Server(forum.server_id);
     Ok(Outcome {
         output: ServerOutput::CreatedThread(Box::new(CreatedServerThread {
             thread: thread.clone(),

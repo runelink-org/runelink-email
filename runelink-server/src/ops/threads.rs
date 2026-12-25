@@ -2,7 +2,7 @@
 //! in its text channel, which the member's home host keeps.
 
 use runelink_types::{
-    channel::{ServerChannelId, ServerChannelRef, TextChannelOwner},
+    channel::{ServerChannelRef, TextChannelOwner},
     read_position::{MessagePosition, OwnedReadPosition, ReadPosition},
     server::ServerRef,
     thread::{
@@ -470,13 +470,9 @@ pub mod auth {
         use super::*;
         use runelink_types::server::ServerId;
 
-        pub async fn create(
-            state: &AppState,
-            channel_id: ServerChannelId,
-        ) -> ApiResult<Req> {
-            let server_ref =
-                channels::auth::local_server_ref(state, channel_id).await?;
-            Ok(Req::ServerMember(server_ref).federated_only())
+        /// Posts are chains of emails, so only syncing starts them.
+        pub fn create() -> Req {
+            Req::Never
         }
 
         pub fn get_by_server(state: &AppState, server_id: ServerId) -> Req {

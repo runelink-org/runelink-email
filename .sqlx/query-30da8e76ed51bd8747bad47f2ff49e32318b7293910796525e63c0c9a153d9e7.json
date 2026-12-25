@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO email_chains (\n            id, mailbox, base_subject, thread_id, related_chain_id\n        )\n        VALUES ($1, $2, $3, $4, $5);\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "30da8e76ed51bd8747bad47f2ff49e32318b7293910796525e63c0c9a153d9e7"
+}

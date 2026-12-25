@@ -6,8 +6,8 @@ use jsonwebtoken::{Algorithm, Header, Validation};
 use rand::{TryRng, rngs::SysRng};
 use runelink_client::validation::{validate_login_name, validate_username};
 use runelink_types::{
-    API_TOKEN_PREFIX, ClientAccessClaims, LoginId, LoginSessionId, NewUser,
-    SignupRequest, TokenResponse, User, UserRef, UserRole,
+    API_TOKEN_PREFIX, ClientAccessClaims, LoginId, LoginSessionId,
+    SignupRequest, TokenResponse, User, UserRef,
     auth::{AuthTokenPasswordRequest, AuthTokenRefreshRequest},
 };
 use sha2::{Digest, Sha256};
@@ -16,8 +16,6 @@ use time::{Duration, OffsetDateTime};
 use tokio::sync::Semaphore;
 
 use crate::{
-    actors::FirstLogin,
-    auth::Authorization,
     bearer_auth::{ClientAuth, Credential},
     db::DbPool,
     error::{ApiError, ApiResult},
@@ -204,27 +202,15 @@ pub async fn hash_password(password: String) -> ApiResult<String> {
     .map_err(|error| ApiError::Internal(format!("hashing error: {error}")))
 }
 
+/// Refused, since the users here stand for the addresses that emails are from.
+/// People use the mailboxes from their own home hosts.
 pub async fn signup(
-    state: &AppState,
-    request: SignupRequest,
+    _state: &AppState,
+    _request: SignupRequest,
 ) -> ApiResult<User> {
-    let name = validate_username(&request.name)
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    let new_user = NewUser {
-        name,
-        host: state.config.public_host().clone(),
-        role: UserRole::User,
-    };
-    let hash = hash_password(request.password).await?;
-    // The user and their password are created together.
-    state
-        .actors
-        .create_user(
-            new_user,
-            Some(FirstLogin::Password { hash }),
-            Authorization::host(),
-        )
-        .await
+    Err(ApiError::AuthError(
+        "This host is only for email, so it has no accounts".into(),
+    ))
 }
 
 pub async fn issue_password_token(

@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT c.id, c.base_subject, t.text_channel_id\n        FROM email_chains c\n        JOIN server_threads t ON t.id = c.thread_id\n        WHERE c.mailbox = $1 AND c.id IN (\n            SELECT chain_id FROM email_chain_references\n            WHERE header_id = ANY($2)\n        )\n        ORDER BY c.created_at, c.id;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "email_chains",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "base_subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "email_chains",
+            "name": "base_subject"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "text_channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "server_threads",
+            "name": "text_channel_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c92621ae7447368f112930c0cf42608cf2ad418cf0aef8414a58e9e60007c589"
+}

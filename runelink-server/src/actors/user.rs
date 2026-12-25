@@ -33,13 +33,8 @@ const DELETE_ATTEMPTS: usize = 3;
 /// How a new home user can log in.
 #[derive(Debug)]
 pub enum FirstLogin {
-    Password {
-        hash: String,
-    },
     /// Another user of this host can log in as the new one.
-    Manager {
-        name: String,
-    },
+    Manager { name: String },
 }
 
 #[derive(Debug)]
@@ -151,12 +146,6 @@ async fn execute(
                     })?;
             let user_ref = user.as_ref();
             match first_login {
-                Some(FirstLogin::Password { hash }) => {
-                    queries::logins::insert_password(
-                        &mut *tx, &user_ref, &hash,
-                    )
-                    .await?;
-                }
                 Some(FirstLogin::Manager { name }) => {
                     queries::logins::insert_manager(&mut *tx, &user_ref, &name)
                         .await?;

@@ -1,0 +1,85 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            t.id AS thread_id,\n            t.updated_at,\n            t.archived_at IS NOT NULL AS \"archived!\",\n            t.metadata AS \"metadata: Json<Metadata>\",\n            r.thread_id AS \"related_thread_id: ServerThreadId\",\n            copies.folders AS \"folders!\",\n            copies.unread AS \"unread!\"\n        FROM email_chains c\n        JOIN server_threads t ON t.id = c.thread_id\n        LEFT JOIN email_chains r ON r.id = c.related_chain_id\n        JOIN (\n            SELECT chain_id,\n                array_agg(DISTINCT folder) AS folders,\n                count(DISTINCT email_id) FILTER (WHERE NOT email_seen) AS unread\n            FROM (\n                SELECT e.chain_id, p.email_id, p.folder,\n                    bool_or(p.seen) OVER (PARTITION BY p.email_id) AS email_seen\n                FROM emails e\n                JOIN email_copies p ON p.email_id = e.id\n                WHERE e.mailbox = $1\n            ) p\n            GROUP BY chain_id\n        ) copies ON copies.chain_id = c.id;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "thread_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "server_threads",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "server_threads",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "archived!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "metadata: Json<Metadata>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "server_threads",
+            "name": "metadata"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "related_thread_id: ServerThreadId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "email_chains",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "folders!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "unread!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "d596fd82bc4e2b5b592375aef9a968fb8192f96773a33ffac4005765c6904d38"
+}

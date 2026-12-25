@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE email_chains\n        SET related_chain_id = $2\n        WHERE id = ANY($1) AND id <> $2 AND related_chain_id IS NULL;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0b4dd5f832b8140d6b32a7890ce68be4a7088df14c9d350a299a362a2c09a41c"
+}

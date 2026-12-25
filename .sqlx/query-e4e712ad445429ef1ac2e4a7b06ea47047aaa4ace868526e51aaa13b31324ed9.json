@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO email_copies (mailbox, folder, uid, email_id, seen)\n        SELECT $1, $2, $3, id, $4\n        FROM emails\n        WHERE mailbox = $1 AND fingerprint = $5\n        ON CONFLICT (mailbox, folder, uid) DO UPDATE\n        SET seen = EXCLUDED.seen;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Bool",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e4e712ad445429ef1ac2e4a7b06ea47047aaa4ace868526e51aaa13b31324ed9"
+}

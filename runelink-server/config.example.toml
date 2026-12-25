@@ -17,3 +17,26 @@ database_url = "postgres://postgres:postgres@localhost/runelink"
 key_dir = "/home/your-user/.local/share/runelink/keys"
 # max_group_dm_members = 1024
 # max_message_page_limit = 100
+
+# Mailboxes to sync, each into its own private server. Repeat for more.
+[[hosts.mailboxes]]
+address = "you@example.com"
+# The server's title, which is the address by default. Only used at first.
+# title = "Mail"
+# Who can read it. The log has an invite for each until they join, and those
+# removed from here lose access.
+users = ["you@runelink.example"]
+# How many days of email to sync at first. Older email stays in the mailbox.
+# history_days = 90
+# The name that your provider gives itself in the Authentication-Results
+# headers of emails you receive. If it's set, messages have the results of its
+# checks (SPF, DKIM, and DMARC) of who emails are really from.
+# authserv_id = "mx.google.com"
+
+[hosts.mailboxes.imap]
+host = "imap.example.com"
+# port = 993
+# The address by default.
+# username = "you@example.com"
+# A file with only the password, or an app password if your provider has them.
+password_file = "/home/your-user/.local/share/runelink/email-password"

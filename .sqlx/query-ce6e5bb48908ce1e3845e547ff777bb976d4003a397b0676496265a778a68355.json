@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO email_folders (mailbox, name, uid_validity)\n        VALUES ($1, $2, $3)\n        ON CONFLICT DO NOTHING;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ce6e5bb48908ce1e3845e547ff777bb976d4003a397b0676496265a778a68355"
+}

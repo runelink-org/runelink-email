@@ -157,6 +157,7 @@ pub async fn insert(
     parent_channel_id: ServerChannelId,
     new_thread: &NewServerThread,
     creator: &UserRef,
+    created_at: OffsetDateTime,
 ) -> ApiResult<(ServerThreadId, TextChannelId)> {
     check_title(new_thread.title.as_ref())?;
     if let Some(metadata) = &new_thread.metadata {
@@ -172,9 +173,9 @@ pub async fn insert(
         r#"
         INSERT INTO server_threads (
             server_id, parent_channel_id, text_channel_id, starter_message_id,
-            title, creator_name, creator_host, metadata
+            title, creator_name, creator_host, metadata, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         RETURNING id;
         "#,
         server_id.as_uuid(),
@@ -185,6 +186,7 @@ pub async fn insert(
         creator.name,
         creator.host.as_str(),
         new_thread.metadata.as_ref().map(Json) as _,
+        created_at,
     )
     .fetch_one(conn)
     .await
@@ -725,6 +727,7 @@ mod tests {
             parent.into(),
             &new_thread,
             &author,
+            crate::db::now(),
         )
         .await
         .unwrap();
@@ -739,7 +742,8 @@ mod tests {
                 server.into(),
                 parent.into(),
                 &new_thread,
-                &author
+                &author,
+                crate::db::now(),
             )
             .await,
             Err(ApiError::Conflict(_))
@@ -971,6 +975,7 @@ mod tests {
                 parent.into(),
                 &new_thread,
                 creator,
+                crate::db::now(),
             )
             .await
             .unwrap();

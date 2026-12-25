@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE emails\n        SET content = NULL, chain_id = $2, message_id = $3\n        WHERE id = $1;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2eb869600500748a1a28e0fa2e048786ab44fcd2a5605cfa17fbd42c72a4ca8a"
+}

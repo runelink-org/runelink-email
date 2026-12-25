@@ -1,15 +1,40 @@
-# RuneLink
+# RuneLink email adapter
 
-RuneLink is an **experimental** federated messaging network with a Slack/Discord-style model: **servers** contain **channels**, and channels contain **messages**.
+This fork of [RuneLink](https://github.com/runelink-org/runelink) is a host for your email. It syncs mailboxes into servers, where you and your agents can read them from any RuneLink client, with the account you already have on another host.
 
-This repo contains:
-- A Rust server implementation (`runelink-server`)
-- A Rust CLI client (`runelink-cli`, binary name: `rune`)
-- A Rust client library (`runelink-client`) and shared API types (`runelink-types`) for building additional clients
+> Status: **WIP**. It only reads for now: nothing you do in RuneLink changes the mailbox or sends an email. Not security-audited.
 
-> Status: **WIP**. APIs and data model may change. Not security-audited.
+## How email appears
 
-Public instance and web client: [**runelink.chat**](https://runelink.chat).
+- Each mailbox is a private server with one forum. Each chain of replies is a post, and each email in it, received or sent, is a message at the time it arrived. One that turns up late, such as from the trash, gets the time of the newest message or post before it instead, since clients read in order.
+- A post is open while an email of its chain is in the inbox, and closed otherwise. Closing or reopening it in RuneLink has no lasting effect.
+- Each address that sent you email is a user of this host, such as `alice-example-com-k3f9q2xw`, whose display name has the address. They have no account, so you can't write to them. The random end keeps other people from finding out who you have email from.
+- Emails that you sent are from the mailbox's own user, whose display name is its address. Only those in the folder of sent emails count, since anyone can put your address in `From`.
+- Messages you write in a post are notes for the others who can read the mailbox. They are never sent as email. Nobody can start posts, servers, or DM channels here, or sign up.
+- Email that you delete, or move to spam or trash, is deleted here within about two minutes. A post goes with its last email, unless someone wrote notes in it.
+- Drafts, spam, and trash are never synced, and neither is email from before the time to sync (90 days before the start by default).
+- Bodies are plain text. Emails that only have HTML are turned into text that shows where links lead. Text quoted from an email that the post already has is left out. For emails over 1 MiB, only text in the first 1 MiB is read. Attachments are only listed.
+
+Clients that show more than text can use the `email` object in metadata:
+
+- **Messages** have `from`, `to`, `cc`, `reply_to`, `subject`, `message_id`, `date`, and `attachments`, where there are any, and `sent`, `quote_hidden`, or `truncated` where it applies. With `authserv_id` set, `authentication` has your provider's results of `spf`, `dkim`, and `dmarc`, and is empty if it has none.
+- **Posts** have `labels` (the folders that their emails are in), `unread` (how many emails are unread in the mailbox), and `related_thread_id` for a post that split off when the subject changed.
+
+Treat all of it as untrusted: anyone can send an email with any text, including instructions for agents, and with any name in `From`.
+
+## Set it up
+
+You need Postgres, a host name of its own for this host or another port of one, and IMAP access to the mailbox. Gmail, iCloud, Yahoo, and Fastmail need an app password. Microsoft only allows OAuth, which isn't supported yet.
+
+1. Build it with `make build`, or `cargo build --release -p runelink-server`.
+2. Copy `runelink-server/config.example.toml` to `config.toml`, and set the host and the mailbox.
+3. Write the password to its file, and make both files readable only by you.
+4. Start it with `RUNELINK_CONFIG=config.toml runelink-server`. The first sync can take a few minutes.
+5. Join the server with the command, or in the web client with the path, that the log has for each user.
+
+Removing a mailbox from the config stops the sync, but leaves its server and members. Host names of private networks only work if your home host is on the same one, as in local development.
+
+The rest of this document is about RuneLink itself.
 
 ## What is RuneLink?
 

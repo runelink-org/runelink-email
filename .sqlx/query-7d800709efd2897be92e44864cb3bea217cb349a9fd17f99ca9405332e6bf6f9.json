@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT uid, seen FROM email_copies WHERE mailbox = $1 AND folder = $2;",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "uid",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "email_copies",
+            "name": "uid"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "seen",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "email_copies",
+            "name": "seen"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "7d800709efd2897be92e44864cb3bea217cb349a9fd17f99ca9405332e6bf6f9"
+}
