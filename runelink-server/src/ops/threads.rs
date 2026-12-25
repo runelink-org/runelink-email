@@ -476,7 +476,8 @@ pub mod auth {
             channel_id: ServerChannelId,
             new_thread: &NewServerThread,
         ) -> ApiResult<Req> {
-            crate::email::send::check_new_post(new_thread)?;
+            crate::email::send::check_new_post(state, channel_id, new_thread)
+                .await?;
             let server_ref =
                 channels::auth::local_server_ref(state, channel_id).await?;
             Ok(Req::ServerMember(server_ref).federated_only())
@@ -502,7 +503,9 @@ pub mod auth {
             update: &ServerThreadUpdate,
         ) -> ApiResult<Req> {
             let (server_ref, access) = access(state, thread_id).await?;
-            let base = if update.title.is_none() && update.metadata.is_none() {
+            let only_archives =
+                update.title.is_none() && update.metadata.is_none();
+            let base = if access.is_post && only_archives {
                 Req::ServerMember(server_ref)
             } else {
                 update_base(server_ref, access.creator)

@@ -64,7 +64,8 @@ impl PeerPolicy {
         self.lookup(host.authority()).await
     }
 
-    async fn lookup(
+    /// Resolves a host and port to the addresses this policy allows.
+    pub async fn lookup(
         self,
         host: impl ToSocketAddrs,
     ) -> io::Result<Vec<SocketAddr>> {
@@ -75,7 +76,7 @@ impl PeerPolicy {
         if addrs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "host has no addresses that federation may connect to",
+                "it has no addresses that this host may connect to",
             ));
         }
         Ok(addrs)

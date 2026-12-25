@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH chain AS (\n            INSERT INTO email_chains (id, mailbox, base_subject, thread_id)\n            SELECT gen_random_uuid(), b.address, o.base_subject, t.id\n            FROM outgoing_emails o\n            JOIN messages m ON m.id = o.message_id\n            JOIN server_threads t\n                ON t.text_channel_id = m.text_channel_id\n                OR t.starter_message_id = m.id\n            JOIN mailboxes b ON b.forum_channel_id = t.parent_channel_id\n            WHERE o.message_id = $1\n            -- So that this returns the ID\n            ON CONFLICT (thread_id) DO UPDATE SET mailbox = EXCLUDED.mailbox\n            RETURNING id\n        )\n        INSERT INTO email_chain_references (chain_id, header_id)\n        SELECT chain.id, o.header_id\n        FROM chain JOIN outgoing_emails o ON o.message_id = $1\n        ON CONFLICT (header_id, chain_id)\n            DO UPDATE SET header_id = EXCLUDED.header_id\n        RETURNING chain_id;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "chain_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "email_chain_references",
+            "name": "chain_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cecd24a8622a25c027399124b36dc2421245d8d086e8ca849f6f4e6096709236"
+}

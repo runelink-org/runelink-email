@@ -18,46 +18,5 @@ key_dir = "/home/your-user/.local/share/runelink/keys"
 # max_group_dm_members = 1024
 # max_message_page_limit = 100
 
-# Mailboxes to sync, each into its own private server. Repeat for more.
-[[hosts.mailboxes]]
-address = "you@example.com"
-# The server's title, which is the address by default. Only used at first.
-# title = "Mail"
-# Who can read it. The log has an invite for each until they join, and those
-# removed from here lose access.
+# Who can create servers here, to add their mailboxes to.
 users = ["you@runelink.example"]
-# How many days of email to sync at first. Older email stays in the mailbox.
-# history_days = 90
-# The name that your provider gives itself at the start of the
-# Authentication-Results headers of emails you receive, or the domain that such
-# names end with. If it's set, messages have its result of checking who emails
-# are really from (DMARC). Only set it if your provider removes headers with this
-# name, or any name that ends with it, that emails already came with.
-# authserv_id = "mx.google.com"
-# What folders are for, if your provider doesn't say so and their names aren't
-# English. Excluded folders aren't synced, and neither are drafts or the folders
-# in either. Use full names, such as "INBOX.Papierkorb" if they are in another
-# folder.
-# folders = { sent = "Gesendet", drafts = "Entwürfe", archive = "Archiv", excluded = ["Papierkorb"] }
-# Which of the users can send emails. What others want to send is saved as a
-# draft.
-# senders = ["you@runelink.example"]
-
-[hosts.mailboxes.imap]
-host = "imap.example.com"
-# port = 993
-# The address by default.
-# username = "you@example.com"
-# A file with only the password, or an app password if your provider has them.
-password_file = "/home/your-user/.local/share/runelink/email-password"
-
-# To send emails
-# [hosts.mailboxes.smtp]
-# host = "smtp.example.com"
-# With TLS from the start on port 465, and STARTTLS on others.
-# port = 465
-# The same as for IMAP by default.
-# username = "you@example.com"
-# password_file = "/home/your-user/.local/share/runelink/email-password"
-# The name that emails are from, along with the address.
-# name = "Your Name"

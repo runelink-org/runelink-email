@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT address, server_id, forum_channel_id, owner_name, synced_since\n        FROM mailboxes\n        WHERE address = $1;\n        ",
+  "query": "\n        SELECT address, server_id, forum_channel_id, owner_name, synced_since\n        FROM mailboxes\n        WHERE server_id = $1 AND address = $2;\n        ",
   "describe": {
     "columns": [
       {
@@ -61,6 +61,7 @@
     ],
     "parameters": {
       "Left": [
+        "Uuid",
         "Text"
       ]
     },
@@ -72,5 +73,5 @@
       false
     ]
   },
-  "hash": "4ed8498538a4269093cc1acc21d111e3c0c19429e0958bfdaa2f7f01de230ceb"
+  "hash": "849df96bb9d8bc1872b2fea4a42fb29841dfc1a295dbf440b0aabc7674040021"
 }

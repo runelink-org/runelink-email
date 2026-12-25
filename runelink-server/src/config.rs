@@ -6,10 +6,9 @@ use std::{
 use runelink_types::{
     host::{DEFAULT_PORT, Host},
     ids::ResourceRef,
+    user::UserRef,
 };
 use serde::Deserialize;
-
-use crate::email::config::MailboxConfig;
 
 pub type ConfigResult<T> = std::result::Result<T, ConfigError>;
 
@@ -73,8 +72,8 @@ pub struct HostConfig {
     pub max_group_dm_members: usize,
     /// The most messages a page of a text channel on this host may have.
     pub max_message_page_limit: u32,
-    /// The mailboxes to sync with.
-    pub mailboxes: Vec<MailboxConfig>,
+    /// Who can create servers here, to add their mailboxes to.
+    pub users: Vec<UserRef>,
 }
 
 impl HostConfig {
@@ -127,7 +126,7 @@ impl HostConfig {
             key_dir: PathBuf::new(),
             max_group_dm_members: DEFAULT_MAX_GROUP_DM_MEMBERS,
             max_message_page_limit: DEFAULT_MAX_MESSAGE_PAGE_LIMIT,
-            mailboxes: Vec::new(),
+            users: Vec::new(),
         }
     }
 
@@ -227,7 +226,7 @@ struct RawHostConfig {
     #[serde(default = "default_max_message_page_limit")]
     max_message_page_limit: u32,
     #[serde(default)]
-    mailboxes: Vec<MailboxConfig>,
+    users: Vec<String>,
 }
 
 impl RawHostConfig {
@@ -272,23 +271,15 @@ impl RawHostConfig {
                 reason: "max_message_page_limit must be at least 1".to_string(),
             });
         }
-        let mailboxes = self
-            .mailboxes
-            .into_iter()
-            .map(MailboxConfig::validate)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(invalid)?;
-        for (index, mailbox) in mailboxes.iter().enumerate() {
-            if mailboxes[..index]
-                .iter()
-                .any(|other| other.address == mailbox.address)
-            {
-                return Err(invalid(format!(
-                    "mailbox `{}` is listed twice",
-                    mailbox.address
-                )));
-            }
-        }
+        let users = self
+            .users
+            .iter()
+            .map(|user| {
+                parse_user(user).ok_or_else(|| {
+                    invalid(format!("`{user}` in users isn't `name@host`"))
+                })
+            })
+            .collect::<ConfigResult<_>>()?;
         let bind_port = self.bind_port.unwrap_or(self.public_port);
         let key_dir = self
             .key_dir
@@ -302,9 +293,16 @@ impl RawHostConfig {
             key_dir,
             max_group_dm_members: self.max_group_dm_members,
             max_message_page_limit: self.max_message_page_limit,
-            mailboxes,
+            users,
         })
     }
+}
+
+fn parse_user(user: &str) -> Option<UserRef> {
+    let (name, host) = user.trim().split_once('@')?;
+    let name = runelink_client::validation::validate_username(name).ok()?;
+    let host = runelink_client::validation::validate_host(host).ok()?;
+    Some(UserRef::new(name, host))
 }
 
 fn default_public_port() -> u16 {

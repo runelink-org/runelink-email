@@ -1,19 +1,19 @@
 //! Syncs mailboxes into servers of this host, which is what makes it an email
-//! adapter. Each mailbox has a private server with a forum, where each chain
-//! of replies is a post. The mailbox decides what the emails are and where
-//! they belong. Members only ask for changes, which [`send`] makes in the
-//! mailbox.
+//! adapter. A server's admins add mailboxes in its [`settings`]. Each has a
+//! forum there, where each chain of replies is a post. The mailbox decides what
+//! the emails are and where they belong. Members only ask for changes, which
+//! [`send`] makes in the mailbox.
 //!
 //! Syncing takes two steps, so that emails are posted oldest first whichever
 //! folder they are in: [`sync`] stores the emails it finds, and [`post`]
 //! posts them and updates the posts they are in.
 
-pub mod config;
 mod html;
 mod imap;
 pub mod parse;
 mod post;
 pub mod send;
+pub mod settings;
 mod sync;
 
 use std::{
@@ -23,25 +23,27 @@ use std::{
 
 use rand::distr::SampleString;
 use runelink_types::{
-    channel::{NewServerChannel, ServerChannelKind},
-    invite::NewServerInvite,
-    server::{NewServer, ServerId, ServerVisibility},
+    channel::{NewServerChannel, ServerChannelId, ServerChannelKind},
+    document::DocumentUpdate,
+    server::ServerId,
     user::{NewUser, UserRef, UserRole},
 };
 use time::OffsetDateTime;
+use tokio::{sync::watch, task::JoinHandle};
 
 use crate::{
     auth::Authorization,
     auth_service::NAME_REUSE_DELAY,
-    db,
     error::{ApiError, ApiResult},
     queries::{self, email::Mailbox},
     state::AppState,
 };
-use config::MailboxConfig;
 use imap::{Connection, Folder, FolderKind, ImapError};
+use settings::{MailboxConfig, Settings};
 use sync::{Place, Unreadable};
 
+/// How often to look for changed settings.
+const SETTINGS_INTERVAL: Duration = Duration::from_secs(2);
 /// How often to look for changes. New emails in the inbox are usually found
 /// at once.
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
@@ -52,6 +54,7 @@ const MIN_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// Trying a wrong password often can lock the account.
 const LOGIN_RETRY_DELAY: Duration = Duration::from_secs(300);
+const MAX_ERROR_CHARS: usize = 500;
 
 #[derive(Debug, thiserror::Error)]
 enum EmailError {
@@ -76,78 +79,280 @@ struct Syncer {
     mailbox: Mailbox,
     /// The user that the mailbox's own emails are from.
     owner: UserRef,
+    status: watch::Sender<Status>,
     unreadable: HashMap<Place, Unreadable>,
     /// Whether to read emails one by one, to find one that can't be read.
     is_careful: bool,
-    has_synced: bool,
     retry_delay: Duration,
 }
 
-/// Sync a mailbox for as long as the host runs.
-pub async fn run(state: AppState, config: MailboxConfig) {
-    let address = config.address.clone();
-    let mut delay = MIN_RETRY_DELAY;
-    let mut syncer = loop {
-        match Syncer::start(&state, &config).await {
-            Ok(syncer) => break syncer,
-            Err(error) => {
-                log::error!("Failed to set up mailbox {address}: {error}");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(MAX_RETRY_DELAY);
+/// How syncing a mailbox goes, for the members of its server.
+#[derive(Clone, PartialEq, Eq)]
+enum Status {
+    Syncing,
+    Synced,
+    Failing {
+        since: OffsetDateTime,
+        error: String,
+    },
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syncing => {
+                write!(f, "syncing, which can take a while the first time")
+            }
+            Self::Synced => write!(f, "in sync"),
+            Self::Failing { since, error } => {
+                let (date, hour, minute) =
+                    (since.date(), since.hour(), since.minute());
+                // Mail servers can say anything
+                let error =
+                    parse::clean_line(error, MAX_ERROR_CHARS).replace('`', "'");
+                write!(
+                    f,
+                    "**not syncing** since {date} {hour:02}:{minute:02} UTC: \
+                     `{error}`"
+                )
             }
         }
-    };
-    tokio::spawn(send::run(state, config, syncer.mailbox.clone()));
-    loop {
-        let Err(error) = syncer.run().await;
-        let delay = match error {
-            EmailError::Imap(ImapError::Login(_)) => LOGIN_RETRY_DELAY,
-            _ => syncer.retry_delay,
-        };
-        log::warn!(
-            "Syncing mailbox {address} stopped and starts again in {} s: \
-             {error}",
-            delay.as_secs()
-        );
-        tokio::time::sleep(delay).await;
-        syncer.retry_delay = (syncer.retry_delay * 2).min(MAX_RETRY_DELAY);
     }
+}
+
+/// The task that syncs a mailbox, as its settings were saved at a time.
+struct Running {
+    saved_at: OffsetDateTime,
+    stop: watch::Sender<()>,
+    status: watch::Receiver<Status>,
+    task: JoinHandle<()>,
+}
+
+/// Sync the mailboxes in the settings of this host's servers for as long as it
+/// runs.
+pub async fn run(state: AppState) {
+    let mut running = HashMap::new();
+    loop {
+        if let Err(error) = apply_settings(&state, &mut running).await {
+            log::error!("Failed to apply the settings of mailboxes: {error}");
+        }
+        tokio::time::sleep(SETTINGS_INTERVAL).await;
+    }
+}
+
+/// Start and stop syncing mailboxes as the settings say, and update what the
+/// servers say about it. A mailbox whose settings were saved again, or that moved
+/// to another server, starts again once it stopped.
+async fn apply_settings(
+    state: &AppState,
+    running: &mut HashMap<String, Running>,
+) -> ApiResult<()> {
+    running.retain(|_, mailbox| !mailbox.task.is_finished());
+    let mut wanted = HashMap::new();
+    for server in queries::email::get_servers(&*state.db_pool).await? {
+        let server_id = server.server_id;
+        let mailboxes = serde_json::from_value::<Settings>(server.settings)
+            .map_err(|error| error.to_string())
+            .and_then(|settings| settings.mailboxes());
+        let mut lines = Vec::new();
+        match mailboxes {
+            Ok(mailboxes) if mailboxes.is_empty() => {
+                lines.push("There are no mailboxes in the settings yet.".into())
+            }
+            Ok(mailboxes) => {
+                for config in mailboxes {
+                    let address = config.address.clone();
+                    wanted.entry(address.clone()).or_insert(server.saved_at);
+                    let mailbox =
+                        running.entry(address.clone()).or_insert_with(|| {
+                            Running::start(
+                                state,
+                                server_id,
+                                server.saved_at,
+                                config,
+                            )
+                        });
+                    // Until then, it may be another server's
+                    let status = if mailbox.saved_at == server.saved_at {
+                        mailbox.status.borrow().to_string()
+                    } else {
+                        "starting".into()
+                    };
+                    lines.push(format!("- `{address}`: {status}"));
+                }
+            }
+            // They were checked, but this version may be stricter
+            Err(error) => {
+                lines.push(format!("The settings are wrong: {error}"))
+            }
+        }
+        let body = lines.join("\n");
+        if let Err(error) =
+            write_document(state, server_id, server.status_channel_id, body)
+                .await
+        {
+            log::error!("Failed to update the status of mailboxes: {error}");
+        }
+    }
+    for (address, mailbox) in running {
+        if wanted.get(address) != Some(&mailbox.saved_at) {
+            mailbox.stop.send_replace(());
+        }
+    }
+    Ok(())
+}
+
+impl Running {
+    fn start(
+        state: &AppState,
+        server_id: ServerId,
+        saved_at: OffsetDateTime,
+        config: MailboxConfig,
+    ) -> Self {
+        let (stop, stopped) = watch::channel(());
+        let (sender, status) = watch::channel(Status::Syncing);
+        let task = tokio::spawn(run_mailbox(
+            state.clone(),
+            server_id,
+            saved_at,
+            config,
+            sender,
+            stopped,
+        ));
+        Self {
+            saved_at,
+            stop,
+            status,
+            task,
+        }
+    }
+}
+
+/// Write a document of the host's, if that changes it.
+async fn write_document(
+    state: &AppState,
+    server_id: ServerId,
+    channel_id: ServerChannelId,
+    body: String,
+) -> ApiResult<()> {
+    let document =
+        queries::channels::get_document(&*state.db_pool, channel_id).await?;
+    if document.body != body {
+        let update = DocumentUpdate {
+            expected_updated_at: document.updated_at,
+            body,
+        };
+        let auth = Authorization::host();
+        state
+            .actors
+            .update_document(server_id, channel_id, update, auth)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Sync a mailbox until `stop` changes.
+async fn run_mailbox(
+    state: AppState,
+    server_id: ServerId,
+    saved_at: OffsetDateTime,
+    config: MailboxConfig,
+    status: watch::Sender<Status>,
+    mut stop: watch::Receiver<()>,
+) {
+    let mut syncer = loop {
+        match Syncer::start(&state, server_id, &config, &status).await {
+            Ok(syncer) => break syncer,
+            Err(error) => {
+                let address = &config.address;
+                log::error!("Failed to set up mailbox {address}: {error}");
+                report_failure(&status, &error.into());
+            }
+        }
+        if tokio::time::timeout(MAX_RETRY_DELAY, stop.changed())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    };
+    let sending = tokio::spawn(send::run(
+        state,
+        config,
+        saved_at,
+        syncer.mailbox.clone(),
+        stop.clone(),
+    ));
+    tokio::select! {
+        () = syncer.run() => {}
+        _ = stop.changed() => {}
+    }
+    // It first finishes the email that it is sending, since only one task may
+    // send from a mailbox
+    let _ = sending.await;
 }
 
 impl Syncer {
     async fn start(
         state: &AppState,
+        server_id: ServerId,
         config: &MailboxConfig,
+        status: &watch::Sender<Status>,
     ) -> ApiResult<Self> {
-        let pool = &*state.db_pool;
+        let address = &config.address;
         let mailbox =
-            match queries::email::find_mailbox(pool, &config.address).await? {
-                Some(mailbox) => mailbox,
-                None => create_mailbox(state, config).await?,
-            };
+            queries::email::find_mailbox(&*state.db_pool, server_id, address)
+                .await?;
+        let mailbox = match mailbox {
+            Some(mailbox) => mailbox,
+            None => create_mailbox(state, server_id, config).await?,
+        };
         let owner = UserRef::new(
             mailbox.owner_name.clone(),
             state.config.public_host().clone(),
         );
-        let syncer = Self {
+        Ok(Self {
             state: state.clone(),
             config: config.clone(),
             mailbox,
             owner,
+            status: status.clone(),
             unreadable: HashMap::new(),
             is_careful: false,
-            has_synced: false,
             retry_delay: MIN_RETRY_DELAY,
-        };
-        // Before connecting, so that it happens even if that fails
-        syncer.remove_access().await?;
-        Ok(syncer)
+        })
     }
 
-    /// Sync until something fails.
-    async fn run(&mut self) -> Result<std::convert::Infallible, EmailError> {
+    /// Sync for as long as this isn't stopped.
+    async fn run(&mut self) {
+        loop {
+            let Err(error) = self.sync_until_failure().await;
+            let is_login =
+                matches!(error, EmailError::Imap(ImapError::Login(_)));
+            let delay = if is_login {
+                LOGIN_RETRY_DELAY
+            } else {
+                self.retry_delay
+            };
+            log::warn!(
+                "Syncing mailbox {} stopped and starts again in {} s: {error}",
+                self.config.address,
+                delay.as_secs()
+            );
+            // Connections end now and then, which only matters if it lasts
+            if is_login || self.retry_delay > MIN_RETRY_DELAY {
+                report_failure(&self.status, &error);
+            }
+            tokio::time::sleep(delay).await;
+            self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
+        }
+    }
+
+    async fn sync_until_failure(
+        &mut self,
+    ) -> Result<std::convert::Infallible, EmailError> {
         let mut connection =
-            Connection::open(&self.config.imap, &self.config.address).await?;
+            Connection::open(&self.config.imap, self.state.peer_policy).await?;
         loop {
             let started = Instant::now();
             let all_folders = connection.folders(&self.config.folders).await?;
@@ -164,10 +369,7 @@ impl Syncer {
             self.delete_missing(synced_at).await?;
             self.update_threads(&folders).await?;
             self.retry_delay = MIN_RETRY_DELAY;
-            if !self.has_synced {
-                // Now, so that they aren't told about each old email
-                self.invite_users().await?;
-                self.has_synced = true;
+            if self.status.send_replace(Status::Synced) != Status::Synced {
                 log::info!("Synced mailbox {}", self.config.address);
             }
             // Last, so that failing at it doesn't keep emails from being synced
@@ -188,122 +390,53 @@ impl Syncer {
             }
         }
     }
-
-    /// Remove members and invites of users that the config doesn't list.
-    async fn remove_access(&self) -> ApiResult<()> {
-        let server_id = self.mailbox.server_id;
-        let users = self.config.user_refs();
-        let is_allowed =
-            |user: &UserRef| *user == self.owner || users.contains(user);
-        let pool = &*self.state.db_pool;
-        for invite in queries::invites::get(pool, server_id, None).await? {
-            let is_allowed = invite.user_ref.as_ref().is_some_and(is_allowed);
-            if !invite.is_spent() && !is_allowed {
-                self.state
-                    .actors
-                    .revoke_invite(
-                        server_id,
-                        invite.code,
-                        Authorization::host(),
-                    )
-                    .await?;
-            }
-        }
-        for (user, _) in
-            queries::memberships::get_local_roles(pool, server_id).await?
-        {
-            if is_allowed(&user) {
-                continue;
-            }
-            self.state
-                .actors
-                .delete_membership(
-                    server_id,
-                    user.clone(),
-                    Authorization::host(),
-                )
-                .await?;
-            log::info!("Removed {user} from mailbox {}", self.config.address);
-            self.state.presence.left(user);
-        }
-        Ok(())
-    }
-
-    /// Log an invite for each user who has yet to join, since only they can
-    /// make their home host do so.
-    async fn invite_users(&self) -> ApiResult<()> {
-        let server_id = self.mailbox.server_id;
-        let pool = &*self.state.db_pool;
-        let members =
-            queries::memberships::get_local_roles(pool, server_id).await?;
-        let invites = queries::invites::get(pool, server_id, None).await?;
-        for user in self.config.user_refs() {
-            if members.iter().any(|(member, _)| *member == user) {
-                continue;
-            }
-            let usable = invites.iter().find(|invite| {
-                invite.user_ref.as_ref() == Some(&user)
-                    && invite.admits(&user, db::now())
-            });
-            let code = match usable {
-                Some(invite) => invite.code.clone(),
-                None => {
-                    let new_invite = NewServerInvite {
-                        user_ref: Some(user.clone()),
-                        max_uses: None,
-                        expires_at: Some(None),
-                    };
-                    self.state
-                        .actors
-                        .create_invite(
-                            server_id,
-                            new_invite,
-                            self.owner.clone(),
-                            Authorization::host(),
-                        )
-                        .await?
-                        .code
-                }
-            };
-            let host = self.state.config.public_host();
-            log::info!(
-                "{user} can join mailbox {} with this command, or in the web \
-                 client at /servers/{host}/{server_id}/join?invite={code}\n\
-                 rune server join --host {host} --server-id {server_id} \
-                 --invite-code {code}",
-                self.config.address
-            );
-        }
-        Ok(())
-    }
 }
 
-/// Create the server for a mailbox, along with the user that owns it. If this
-/// is interrupted, they are left unused and the next attempt creates others.
+fn report_failure(status: &watch::Sender<Status>, error: &EmailError) {
+    let error = match error {
+        EmailError::Imap(error) => error.to_string(),
+        EmailError::Api(ApiError::Conflict(reason)) => reason.clone(),
+        EmailError::Api(_) => "this host has a problem".into(),
+    };
+    status.send_modify(|status| {
+        let since = match status {
+            Status::Failing { since, .. } => *since,
+            _ => OffsetDateTime::now_utc(),
+        };
+        *status = Status::Failing { since, error };
+    });
+}
+
+/// Create the forum of a mailbox. If this is interrupted, that is left unused
+/// and the next attempt creates another.
 async fn create_mailbox(
     state: &AppState,
+    server_id: ServerId,
     config: &MailboxConfig,
 ) -> ApiResult<Mailbox> {
     let address = &config.address;
+    if queries::email::is_elsewhere(&*state.db_pool, server_id, address).await?
+    {
+        return Err(ApiError::Conflict("another server has it".into()));
+    }
     let owner =
         create_user(state, address, std::slice::from_ref(address)).await?;
-    let new_server = NewServer {
-        title: config.title.clone().unwrap_or_else(|| address.clone()),
+    let new_channel = NewServerChannel {
+        kind: ServerChannelKind::Forum,
+        title: address.clone(),
         description: None,
-        visibility: ServerVisibility::Private,
-        discoverable: Some(false),
-        default_channels: false,
+        metadata: None,
+        parent_channel_id: None,
     };
-    let server = state
+    let forum = state
         .actors
-        .create_server(new_server, owner.clone(), Authorization::host())
+        .create_channel(server_id, new_channel, Authorization::host())
         .await?;
-    let forum_channel_id = create_forum(state, server.id).await?;
     let history = time::Duration::days(config.history_days.into());
     let mailbox = Mailbox {
         address: address.clone(),
-        server_id: server.id,
-        forum_channel_id,
+        server_id,
+        forum_channel_id: forum.id,
         owner_name: owner.name,
         synced_since: (OffsetDateTime::now_utc() - history).date(),
     };
@@ -314,26 +447,8 @@ async fn create_mailbox(
 /// What a folder's UIDs are valid for, along with the IMAP account.
 fn uid_validity(config: &MailboxConfig, validity: u32) -> String {
     let imap = &config.imap;
-    let username = imap.username.as_ref().unwrap_or(&config.address);
+    let username = &imap.username;
     format!("{validity} for {username} on {}:{}", imap.host, imap.port)
-}
-
-async fn create_forum(
-    state: &AppState,
-    server_id: ServerId,
-) -> ApiResult<runelink_types::channel::ServerChannelId> {
-    let new_channel = NewServerChannel {
-        kind: ServerChannelKind::Forum,
-        title: "mail".into(),
-        description: None,
-        metadata: None,
-        parent_channel_id: None,
-    };
-    let channel = state
-        .actors
-        .create_channel(server_id, new_channel, Authorization::host())
-        .await?;
-    Ok(channel.id)
 }
 
 /// Create a user that stands for an address, with the first display name that

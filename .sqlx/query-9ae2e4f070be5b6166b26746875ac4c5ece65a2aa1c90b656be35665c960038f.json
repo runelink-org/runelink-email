@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outgoing_emails o\n        SET status = 'sending'\n        FROM messages m\n        JOIN server_threads t\n            ON t.text_channel_id = m.text_channel_id\n            OR t.starter_message_id = m.id\n        JOIN email_servers s ON s.server_id = t.server_id\n        JOIN server_users u ON u.server_id = t.server_id\n            AND u.user_name = m.author_name AND u.user_host = m.author_host\n        WHERE o.message_id = $1 AND o.created_at = $2 AND o.status = 'ready'\n            AND m.id = o.message_id AND m.deleted_at IS NULL\n            AND u.role = 'admin' AND s.saved_at = $3;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9ae2e4f070be5b6166b26746875ac4c5ece65a2aa1c90b656be35665c960038f"
+}

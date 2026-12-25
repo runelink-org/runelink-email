@@ -19,7 +19,8 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 
-use super::config::{FolderNames, ImapConfig};
+use super::settings::{FolderNames, Login};
+use crate::peer_policy::PeerPolicy;
 
 /// How long the server may take over a command, or over a batch of emails.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,6 +72,14 @@ fn is_unreadable(error: &Error) -> bool {
 }
 
 type ImapResult<T> = Result<T, ImapError>;
+
+/// What the server says in a response, which errors have in debug format.
+fn text_of(response: &str) -> &str {
+    response
+        .split_once("info: Some(\"")
+        .and_then(|(_, text)| text.strip_suffix("\")"))
+        .unwrap_or(response)
+}
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Debug {}
 
@@ -139,29 +148,20 @@ async fn limited<T, E: Into<ImapError>>(
 }
 
 impl Connection {
-    pub async fn open(config: &ImapConfig, address: &str) -> ImapResult<Self> {
-        let password = tokio::fs::read_to_string(&config.password_file)
-            .await
-            .map_err(|error| {
-            ImapError::Login(format!(
-                "can't read `{}`: {error}",
-                config.password_file.display()
-            ))
-        })?;
-        let stream = limited(TIMEOUT, connect(config)).await?;
+    pub async fn open(login: &Login, policy: PeerPolicy) -> ImapResult<Self> {
+        let stream = limited(TIMEOUT, connect(login, policy)).await?;
         let mut client = Client::new(stream);
         limited(TIMEOUT, async {
             client.read_response().await?.ok_or(Error::ConnectionLost)
         })
         .await?;
-        let username = config.username.as_deref().unwrap_or(address);
         let mut session = limited(TIMEOUT, async {
             client
-                .login(username, password.trim_end_matches(['\r', '\n']))
+                .login(&login.username, &login.password)
                 .await
                 .map_err(|(error, _)| match error {
-                    Error::No(reason) | Error::Bad(reason) => {
-                        ImapError::Login(reason)
+                    Error::No(response) | Error::Bad(response) => {
+                        ImapError::Login(text_of(&response).into())
                     }
                     error => error.into(),
                 })
@@ -501,12 +501,17 @@ impl Connection {
     }
 }
 
-async fn connect(config: &ImapConfig) -> ImapResult<Box<dyn Stream>> {
+async fn connect(
+    login: &Login,
+    policy: PeerPolicy,
+) -> ImapResult<Box<dyn Stream>> {
     let failed = |error: std::io::Error| ImapError::Connect(error.to_string());
-    let stream = TcpStream::connect((&*config.host, config.port))
+    let addresses = policy
+        .lookup((&*login.host, login.port))
         .await
         .map_err(failed)?;
-    if config.insecure {
+    let stream = TcpStream::connect(&*addresses).await.map_err(failed)?;
+    if login.insecure {
         return Ok(Box::new(stream));
     }
     let roots = rustls::RootCertStore {
@@ -519,7 +524,7 @@ async fn connect(config: &ImapConfig) -> ImapResult<Box<dyn Stream>> {
     .map_err(|error| ImapError::Connect(error.to_string()))?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from(config.host.clone())
+    let name = rustls::pki_types::ServerName::try_from(login.host.clone())
         .map_err(|error| ImapError::Connect(error.to_string()))?;
     let stream = TlsConnector::from(Arc::new(tls))
         .connect(name, stream)

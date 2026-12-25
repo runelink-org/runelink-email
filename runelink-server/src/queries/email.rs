@@ -14,9 +14,149 @@ use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
-    email::parse::Email,
+    email::{parse::Email, settings::Settings},
     error::{ApiError, ApiResult},
 };
+
+/// A server that mailboxes are added to.
+pub struct EmailServer {
+    pub server_id: ServerId,
+    pub status_channel_id: ServerChannelId,
+    /// Not read yet, so that wrong ones don't stop other servers.
+    pub settings: serde_json::Value,
+    pub saved_at: OffsetDateTime,
+}
+
+pub async fn get_servers(
+    executor: impl PgExecutor<'_>,
+) -> ApiResult<Vec<EmailServer>> {
+    let servers = sqlx::query_as!(
+        EmailServer,
+        r#"
+        SELECT server_id, status_channel_id,
+            settings, saved_at
+        FROM email_servers;
+        "#,
+    )
+    .fetch_all(executor)
+    .await?;
+    Ok(servers)
+}
+
+pub async fn insert_server(
+    executor: impl PgExecutor<'_>,
+    server_id: ServerId,
+    settings_channel_id: ServerChannelId,
+    status_channel_id: ServerChannelId,
+    settings: &Settings,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        INSERT INTO email_servers (
+            server_id, settings_channel_id, status_channel_id, settings
+        )
+        VALUES ($1, $2, $3, $4);
+        "#,
+        server_id.as_uuid(),
+        settings_channel_id.as_uuid(),
+        status_channel_id.as_uuid(),
+        Json(settings) as _,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// The last settings of a server. If this version can't read them, admins start
+/// over.
+pub async fn get_settings(
+    executor: impl PgExecutor<'_>,
+    server_id: ServerId,
+) -> ApiResult<Settings> {
+    let settings = sqlx::query_scalar!(
+        "SELECT settings FROM email_servers WHERE server_id = $1;",
+        server_id.as_uuid(),
+    )
+    .fetch_one(executor)
+    .await?;
+    Ok(serde_json::from_value(settings).unwrap_or_default())
+}
+
+pub async fn update_settings(
+    executor: impl PgExecutor<'_>,
+    server_id: ServerId,
+    settings: &Settings,
+) -> ApiResult<()> {
+    sqlx::query!(
+        r#"
+        UPDATE email_servers SET settings = $2, saved_at = NOW()
+        WHERE server_id = $1;
+        "#,
+        server_id.as_uuid(),
+        Json(settings) as _,
+    )
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// What a channel is to the host, apart from others that members can add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum ChannelPurpose {
+    Settings,
+    Status,
+    /// The forum of a mailbox that is in the settings.
+    Mailbox,
+}
+
+pub async fn find_purpose(
+    executor: impl PgExecutor<'_>,
+    channel_id: ServerChannelId,
+) -> ApiResult<Option<ChannelPurpose>> {
+    let purpose = sqlx::query_scalar!(
+        r#"
+        SELECT CASE
+            WHEN settings_channel_id = $1 THEN 'settings' ELSE 'status'
+        END AS "purpose!: ChannelPurpose"
+        FROM email_servers
+        WHERE settings_channel_id = $1 OR status_channel_id = $1
+        UNION ALL
+        SELECT 'mailbox'
+        FROM mailboxes m JOIN email_servers s ON s.server_id = m.server_id
+        WHERE m.forum_channel_id = $1 AND s.settings -> 'mailboxes'
+            @> jsonb_build_array(jsonb_build_object('address', m.address));
+        "#,
+        channel_id.as_uuid(),
+    )
+    .fetch_optional(executor)
+    .await?;
+    Ok(purpose)
+}
+
+/// Whether another server has a mailbox, or still has its emails.
+pub async fn is_elsewhere(
+    executor: impl PgExecutor<'_>,
+    server_id: ServerId,
+    address: &str,
+) -> ApiResult<bool> {
+    let is_elsewhere = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM mailboxes WHERE address = $2 AND server_id <> $1
+        ) OR EXISTS (
+            SELECT 1 FROM email_servers
+            WHERE server_id <> $1 AND settings -> 'mailboxes'
+                @> jsonb_build_array(jsonb_build_object('address', $2::TEXT))
+        ) AS "is_elsewhere!";
+        "#,
+        server_id.as_uuid(),
+        address,
+    )
+    .fetch_one(executor)
+    .await?;
+    Ok(is_elsewhere)
+}
 
 /// Where a mailbox's emails are posted.
 #[derive(Clone, Debug)]
@@ -30,6 +170,7 @@ pub struct Mailbox {
 
 pub async fn find_mailbox(
     executor: impl PgExecutor<'_>,
+    server_id: ServerId,
     address: &str,
 ) -> ApiResult<Option<Mailbox>> {
     let mailbox = sqlx::query_as!(
@@ -37,8 +178,9 @@ pub async fn find_mailbox(
         r#"
         SELECT address, server_id, forum_channel_id, owner_name, synced_since
         FROM mailboxes
-        WHERE address = $1;
+        WHERE server_id = $1 AND address = $2;
         "#,
+        server_id.as_uuid(),
         address,
     )
     .fetch_optional(executor)

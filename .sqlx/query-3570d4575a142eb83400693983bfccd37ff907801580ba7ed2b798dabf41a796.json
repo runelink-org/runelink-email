@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT EXISTS (\n            SELECT 1 FROM mailboxes WHERE address = $2 AND server_id <> $1\n        ) OR EXISTS (\n            SELECT 1 FROM email_servers\n            WHERE server_id <> $1 AND settings -> 'mailboxes'\n                @> jsonb_build_array(jsonb_build_object('address', $2::TEXT))\n        ) AS \"is_elsewhere!\";\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_elsewhere!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3570d4575a142eb83400693983bfccd37ff907801580ba7ed2b798dabf41a796"
+}

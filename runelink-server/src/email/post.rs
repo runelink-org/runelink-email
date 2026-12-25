@@ -86,7 +86,7 @@ impl Syncer {
             && let Some(header_id) = &email.header_id
             && let Some(outgoing) = queries::outgoing_emails::find_sent(
                 pool,
-                mailbox.server_id,
+                mailbox.forum_channel_id,
                 header_id,
             )
             .await?

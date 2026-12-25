@@ -1,18 +1,18 @@
 # RuneLink email adapter
 
-This fork of [RuneLink](https://github.com/runelink-org/runelink) is a host for your email. It syncs mailboxes into servers, where you and your agents can read them from any RuneLink client, with the account you already have on another host.
+This fork of [RuneLink](https://github.com/runelink-org/runelink) is a host for your email. It syncs mailboxes into servers, where you and your agents can read them from any RuneLink client, with the account you already have on another host. You add and change mailboxes from the client too.
 
 > Status: **WIP**. Not security-audited.
 
 ## How email appears
 
-- Each mailbox is a private server with one forum. Each chain of replies is a post, and each email in it, received or sent, is a message at the time it arrived. One that turns up late, such as from the trash, gets the time of the newest message or post before it instead, since clients read in order.
+- Each mailbox is a forum in a private server, which can have several. Each chain of replies is a post, and each email in it, received or sent, is a message at the time it arrived. One that turns up late, such as from the trash, gets the time of the newest message or post before it instead, since clients read in order.
 - A post is open while an email of its chain is in the inbox, and closed otherwise. Closing it in RuneLink moves its emails from the inbox to the archive, and reopening it moves the last one back to the inbox, both within a minute or so. If the mailbox can't do that, the post goes back to how it was. An email that arrives after you close it opens it again.
 - Each address that sent you email is a user of this host, such as `alice-example-com-k3f9q2xw`, whose display name has the address. They have no account, so you can't write to them. The random end keeps other people from finding out who you have email from. They stay after their emails are deleted.
 - Emails that you sent are from the mailbox's own user, whose display name is its address. Only those in the folder of sent emails count, since anyone can put your address in `From`. Others from your address are shown as `Unverified`, after a few minutes without one there, or a day if a folder or email can't be read.
-- Messages you write in a post are notes for the others who can read the mailbox, unless they [ask to be sent](#send-email). Nobody can start servers or DM channels here, or sign up.
+- Messages you write in a post are notes for the others who can read the mailbox, unless they [ask to be sent](#send-email). Only users that the config lists can create servers here, and nobody can start DM channels or sign up.
 - Email that you delete, or move to spam or trash, is deleted here within minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote notes in it, which closes it.
-- Drafts, spam, trash, and the folders in those aren't synced, and neither is email from before the time to sync (90 days before the start by default). If your provider doesn't say which folders those are, and they don't have the usual English names, list them in the config. This doesn't create folders, so without one for drafts, sent emails, or the archive, those can't be saved or moved there.
+- Drafts, spam, trash, and the folders in those aren't synced, and neither is email from before the time to sync (90 days before the start by default). If your provider doesn't say which folders those are, and they don't have the usual English names, list them in the settings. This doesn't create folders, so without one for drafts, sent emails, or the archive, those can't be saved or moved there.
 - Bodies are plain text. Emails that only have HTML are turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read. Attachments are only listed.
 
 Clients that show more than text can use the `email` object in metadata:
@@ -30,7 +30,7 @@ A message is sent as an email, or saved as a draft, if its metadata says so:
 { "email": { "action": "send", "to": ["Alice <alice@example.com>"], "cc": [] } }
 ```
 
-- **`action`** is `send` or `draft`. Only users that the config lists as `senders` can send. What others want to send is saved as a draft, for someone to check and send in a mail client.
+- **`action`** is `send` or `draft`. Only the server's admins can send. What others want to send is saved as a draft, for someone to check and send in a mail client.
 - **`to` and `cc`** are optional in a post that has emails. By default, the email goes to everyone in the one it replies to: the message in `reply_to`, or else the last email before it. That may be one that just arrived, so set `reply_to` or `to` if it matters. With `to`, it only goes to those in `to` and `cc`, 50 at most. With only `cc`, that replaces the other recipients but not who wrote the email. Anything else, such as `bcc`, is refused.
 - **To start a new chain**, create a post with such a starter message, which needs `to`. The title is the subject, and changing it later has no effect on the emails.
 
@@ -40,22 +40,56 @@ It is sent 10 seconds after the last change, and can be edited or deleted until 
 | --- | --- |
 | `sending`, `saving` | It waits to be sent or saved. If that didn't work for now, `error` says why, and it is tried again, for a day if it is to be sent. Edit or delete the message to stop that. |
 | `sent`, `draft` | Done. A sent email is also in the mailbox's folder of sent emails. |
-| `failed` | It wasn't sent or saved, for the reason in `error`. Edit the message to try again. |
+| `failed` | It wasn't sent or saved, for the reason in `error`, such as that the mailbox was removed from the settings for more than a day. Edit the message to try again. |
 | `unknown` | The connection or this host stopped while it was sent, so it may have been. It isn't tried again, so that nobody gets it twice. This becomes `sent` if the email turns up in the folder of sent emails, and until then, you can delete the message. |
 
 Emails are plain text and can't have attachments yet. They don't quote the email they reply to.
 
 ## Set it up
 
-You need Postgres, a host name of its own for this host or another port of one, and IMAP access to the mailbox, along with SMTP to send. Gmail, iCloud, Yahoo, and Fastmail need an app password. Microsoft only allows OAuth, which isn't supported yet.
+You need Postgres, and a host name of its own for this host or another port of one.
 
 1. Build it with `make build`, or `cargo build --release -p runelink-email-adapter`.
-2. Copy `runelink-server/config.example.toml` to `config.toml`, and set the host and the mailbox.
-3. Write the password to its file, and make both files readable only by you.
-4. Start it with `RUNELINK_CONFIG=config.toml runelink-email-adapter`. The first sync takes a few minutes, or about an hour for 50,000 emails.
-5. Join the server with the command, or in the web client with the path, that the log has for each user.
+2. Copy `runelink-server/config.example.toml` to `config.toml`, and set the host and the `users` who can create servers here.
+3. Start it with `RUNELINK_CONFIG=config.toml runelink-email-adapter`.
+4. In a RuneLink client, create a server on this host, and [add your mailboxes](#mailbox-settings) to it.
 
-Changes to the config take effect when you restart it. Removing a mailbox from the config stops the sync, but leaves its server and members. Host names of private networks only work if your home host is on the same one, as in local development.
+Host names of private networks only work if your home host is on the same one, as in local development.
+
+## Mailbox settings
+
+Each server here starts with two documents: `settings`, where its admins list the mailboxes to sync, and `status`, which says how syncing each of them goes. Invite others to the server to share its mailboxes.
+
+The settings are the first `json` code block of the document, and the text around it is yours. Members can read that text, so never put a password there:
+
+```json
+{
+  "mailboxes": [
+    { "address": "you@gmail.com", "password": "an app password" },
+    {
+      "address": "you@example.com",
+      "password": "…",
+      "imap": { "host": "imap.example.com" },
+      "smtp": { "host": "smtp.example.com" }
+    }
+  ]
+}
+```
+
+The first sync takes a few minutes, or about an hour for 50,000 emails. The host takes the passwords out of that code block and shows `(saved)` instead, so members can't read them. It keeps them in its database as they are, so keep that and its backups safe. When you save from an account on another host, that host passes the settings on, so it can read them too. Leave `(saved)` as it is to keep a password. Changing a mailbox's `imap` or `smtp` takes its password again, so that another admin can't send it elsewhere. If the mail server refuses a login, saving the settings again tries it again at once, while emails that wait to be sent are tried again within five minutes.
+
+Gmail, iCloud, Yahoo, and Fastmail need an app password, and nothing else has to be set for them. Microsoft only allows OAuth, which isn't supported yet.
+
+| Setting | Meaning |
+| --- | --- |
+| `address`, `password` | The mailbox and its password. |
+| `name` | The name that emails you send are from, along with the address. |
+| `history_days` | How many days of email to sync at first, 90 by default. Older email stays in the mailbox. |
+| `imap`, `smtp` | The mail servers to read and send with. Without `smtp`, emails can only be saved as drafts. Each has a `host`, and can have a `port` (993 and 465 by default), a `username` (the address by default), and a `password` if it's another one. SMTP on ports other than 465 uses STARTTLS. Mail servers need TLS and a public address, unless this host is only on a local network. `"insecure": true` turns TLS off for a mail server on the same machine as such a host. |
+| `folders` | What folders are for, if your provider doesn't say so and their names aren't English, such as `{ "sent": "Gesendet", "drafts": "Entwürfe", "archive": "Archiv", "excluded": ["Papierkorb"] }`. Excluded folders aren't synced, and neither are drafts or the folders in either. Use full names, such as `INBOX.Papierkorb` if they are in another folder. |
+| `authserv_id` | The name that your provider gives itself at the start of the `Authentication-Results` headers of emails you receive, or the domain that such names end with. With it, messages have the provider's result of checking who emails are really from (DMARC). Only set it if your provider removes headers with this name, or any name that ends with it, that emails already came with. Gmail's is known. |
+
+Removing a mailbox from the settings stops the sync but keeps its forum, which you can then delete. Adding it again continues in the same forum, and sends what members asked for in the last day. A mailbox can only be in one server of a host.
 
 The rest of this document is about RuneLink itself.
 
