@@ -7,9 +7,9 @@
 //! known whether that worked, it isn't tried again, and the message says so
 //! until the email turns up in the mailbox.
 //!
-//! Sending has its own task, so that it doesn't wait for the mailbox. What
-//! changes the mailbox is done by the one that syncs it, right before that, so
-//! that the next sync finds what changed.
+//! Sending has its own task, so that it doesn't wait for the mailbox. The one
+//! that syncs the mailbox also changes it. It moves emails right before that, so
+//! that the sync finds where they are.
 
 use std::{cmp::Reverse, collections::HashSet};
 
@@ -407,6 +407,21 @@ impl Sender {
                 self.note_unsent(outgoing, Status::Failed, error).await?;
                 continue;
             }
+            // The config may have changed since it was written
+            let message = queries::messages::get_by_id(
+                &*self.state.db_pool,
+                self.state.config.public_host(),
+                outgoing.message_id,
+            )
+            .await?;
+            if !message
+                .author
+                .is_some_and(|it| self.config.can_send(&it.as_ref()))
+            {
+                let error = "Its author can't send emails from here any more";
+                self.note_unsent(outgoing, Status::Failed, error).await?;
+                continue;
+            }
             match self.connect().await {
                 Ok(connection) => self.send_email(connection, outgoing).await?,
                 // Trying a wrong password often can lock the account, so the
@@ -506,15 +521,16 @@ impl Sender {
                 return Ok(());
             }
             Ok(Err(error)) => {
-                let status = if error.is_permanent() || error.is_client() {
-                    Status::Failed
+                let reason = error.to_string();
+                if error.is_permanent() || error.is_client() {
+                    (Status::Failed, reason)
                 } else if error.is_transient() {
-                    Status::Ready
+                    (Status::Ready, reason)
                 } else {
                     // Such as if the connection broke
-                    Status::Unknown
-                };
-                (status, error.to_string())
+                    let reason = format!("no answer from the server: {reason}");
+                    (Status::Unknown, reason)
+                }
             }
             Err(_) => (Status::Unknown, TOO_SLOW.into()),
         };
@@ -524,15 +540,13 @@ impl Sender {
 
 /// What members ask to change in the mailbox.
 impl Syncer {
-    /// Save drafts and sent emails in their folders, and move the emails of
-    /// posts that members closed or reopened.
-    pub(super) async fn change_mailbox(
+    /// Save drafts and sent emails in their folders.
+    pub(super) async fn save_emails(
         &self,
         connection: &mut Connection,
         folders: &[Folder],
     ) -> EmailResult<()> {
         let pool = &*self.state.db_pool;
-        let address = &self.mailbox.address;
         let server_id = self.mailbox.server_id;
         for status in [Status::Ready, Status::Sent] {
             for outgoing in
@@ -544,6 +558,17 @@ impl Syncer {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Move the emails of posts that members closed or reopened.
+    pub(super) async fn move_chains(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+    ) -> EmailResult<()> {
+        let pool = &*self.state.db_pool;
+        let address = &self.mailbox.address;
         // Each is only tried once, so if that fails, the post goes by the
         // mailbox again
         while let Some((chain_id, archived)) =

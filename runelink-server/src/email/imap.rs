@@ -428,13 +428,8 @@ impl Connection {
             let size = content.len();
             let command =
                 format!("APPEND {} {flags} {{{size}}}", quoted(folder)?);
-            self.run_with(
-                FETCH_TIMEOUT,
-                command,
-                Some(content),
-                |_| None::<()>,
-            )
-            .await?;
+            self.run_with(TIMEOUT, command, Some(content), |_| None::<()>)
+                .await?;
         }
         Ok(())
     }

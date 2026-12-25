@@ -150,8 +150,9 @@ impl Syncer {
             Connection::open(&self.config.imap, &self.config.address).await?;
         loop {
             let started = Instant::now();
-            let mut folders = connection.folders(&self.config.folders).await?;
-            self.change_mailbox(&mut connection, &folders).await?;
+            let all_folders = connection.folders(&self.config.folders).await?;
+            self.move_chains(&mut connection, &all_folders).await?;
+            let mut folders = all_folders.clone();
             folders.retain(|folder| folder.kind != FolderKind::Drafts);
             // Without it, its emails would seem to be deleted
             let inbox = folders
@@ -169,6 +170,8 @@ impl Syncer {
                 self.has_synced = true;
                 log::info!("Synced mailbox {}", self.config.address);
             }
+            // Last, so that failing at it doesn't keep emails from being synced
+            self.save_emails(&mut connection, &all_folders).await?;
             // New emails are found in the inbox until all folders are due
             let next = (started + SYNC_INTERVAL).max(Instant::now() + PAUSE);
             loop {

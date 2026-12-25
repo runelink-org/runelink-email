@@ -445,6 +445,21 @@ pub async fn check_deletable(
     )
     .fetch_all(&mut *conn)
     .await?;
+    let is_in_mailbox = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM emails WHERE message_id = ANY($1)
+        ) AS "is_in_mailbox!";
+        "#,
+        &message_ids,
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if is_in_mailbox {
+        return Err(ApiError::Conflict(
+            "This post has emails, so delete them in the mailbox".into(),
+        ));
+    }
     check_changeable(conn, &message_ids, true).await
 }
 
