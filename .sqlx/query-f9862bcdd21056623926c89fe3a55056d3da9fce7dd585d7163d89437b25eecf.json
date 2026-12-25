@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT o.message_id, m.text_channel_id, o.is_draft,\n            o.status AS \"status: Status\", o.header_id, o.base_subject,\n            o.recipients, o.content, o.created_at\n        FROM outgoing_emails o\n        JOIN messages m ON m.id = o.message_id\n        JOIN server_threads t\n            ON t.text_channel_id = m.text_channel_id\n            OR t.starter_message_id = m.id\n        WHERE t.server_id = $1 AND o.status = $2\n            AND o.next_attempt_at <= NOW()\n        ORDER BY o.next_attempt_at, m.created_at;\n        ",
+  "query": "\n        SELECT o.message_id, m.text_channel_id, o.is_draft,\n            o.status AS \"status: Status\", o.header_id, o.base_subject,\n            o.recipients, o.content, o.created_at\n        FROM outgoing_emails o\n        JOIN messages m ON m.id = o.message_id\n        JOIN server_threads t\n            ON t.text_channel_id = m.text_channel_id\n            OR t.starter_message_id = m.id\n        WHERE o.header_id = $1 AND t.parent_channel_id = $2 AND NOT o.is_draft\n            AND o.status IN ('sending', 'unknown', 'sent', 'done');\n        ",
   "describe": {
     "columns": [
       {
@@ -105,8 +105,8 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Text"
+        "Text",
+        "Uuid"
       ]
     },
     "nullable": [
@@ -121,5 +121,5 @@
       false
     ]
   },
-  "hash": "0c58e190f38592f25041491f4f96c7a655e234de2a346ed16ddc50b7f1368911"
+  "hash": "f9862bcdd21056623926c89fe3a55056d3da9fce7dd585d7163d89437b25eecf"
 }

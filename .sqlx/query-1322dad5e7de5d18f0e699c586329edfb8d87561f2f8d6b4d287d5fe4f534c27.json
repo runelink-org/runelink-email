@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT server_id, status_channel_id,\n            settings, saved_at\n        FROM email_servers;\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "server_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "email_servers",
+            "name": "server_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "status_channel_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "email_servers",
+            "name": "status_channel_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "settings",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "email_servers",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "saved_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "email_servers",
+            "name": "saved_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1322dad5e7de5d18f0e699c586329edfb8d87561f2f8d6b4d287d5fe4f534c27"
+}

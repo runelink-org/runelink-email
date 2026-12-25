@@ -8,6 +8,7 @@ use runelink_types::{
         ServerChannelKind, ServerChannelMove, ServerChannelUpdate,
         TextChannelId, TextChannelOwner,
     },
+    document::{Document, DocumentUpdate},
     host::Host,
     invite::{
         MULTI_USE_INVITE_LIFETIME, NewServerInvite, SINGLE_USE_INVITE_LIFETIME,
@@ -37,10 +38,10 @@ use super::{
 use crate::{
     auth::Authorization,
     auth_service::NAME_REUSE_DELAY,
-    channel_tree, db,
+    channel_tree, db, email,
     error::{ApiError, ApiResult},
     ops::read_positions::is_storable,
-    queries,
+    queries::{self, email::ChannelPurpose},
 };
 
 /// Long enough that codes can't be guessed.
@@ -58,6 +59,10 @@ pub(super) enum ServerOp {
     UpdateChannel {
         channel_id: ServerChannelId,
         update: ServerChannelUpdate,
+    },
+    UpdateDocument {
+        channel_id: ServerChannelId,
+        update: DocumentUpdate,
     },
     MoveChannel {
         channel_id: ServerChannelId,
@@ -109,6 +114,7 @@ pub(super) enum ServerOutput {
     Server(Server),
     Channel(ServerChannel),
     Channels(Vec<ServerChannel>),
+    Document(Document),
     Membership(Box<FullServerMembership>),
     Invite(Box<ServerInvite>),
     /// And the members it removed.
@@ -144,27 +150,61 @@ impl OwnerActor for ServerActor {
         ctx: &ActorCtx,
         server_id: ServerId,
         state: &OwnerState,
-        op: ServerOp,
+        mut op: ServerOp,
         auth: Authorization,
     ) -> ApiResult<(Transaction<'static, Postgres>, Outcome<ServerOutput>)>
     {
         let owner = TextChannelOwner::Server(server_id);
         let mut tx = begin_checked(ctx, owner, state, &auth).await?;
         if !auth.is_host() {
-            apply_to_emails(&mut tx, &op).await?;
+            apply_to_emails(&mut tx, server_id, &mut op).await?;
         }
         let outcome = apply(ctx, server_id, state, &mut tx, op).await?;
         Ok((tx, outcome))
     }
 }
 
-/// What a member does to a post is also about its emails: closing it archives
-/// them, and it can only be deleted while it has none.
+/// What members do can also be about mailboxes. Closing a post archives its
+/// emails, and it can only be deleted while it has none. The settings are
+/// checked, and the channels that the host needs stay as they are.
 async fn apply_to_emails(
     conn: &mut PgConnection,
-    op: &ServerOp,
+    server_id: ServerId,
+    op: &mut ServerOp,
 ) -> ApiResult<()> {
+    // Not as conflicts, which clients take for a newer version
+    let refuse = |reason: &str| Err(ApiError::BadRequest(reason.into()));
     match op {
+        ServerOp::Update(update) => {
+            if update.visibility == Some(ServerVisibility::Public)
+                || update.discoverable == Some(true)
+            {
+                return refuse("Servers with mailboxes are always private");
+            }
+        }
+        ServerOp::UpdateDocument { channel_id, update } => {
+            match queries::email::find_purpose(&mut *conn, *channel_id).await? {
+                Some(ChannelPurpose::Settings) => {
+                    email::settings::save(conn, server_id, &mut update.body)
+                        .await?;
+                }
+                Some(ChannelPurpose::Status) => {
+                    return refuse("Only the host writes this document");
+                }
+                _ => {}
+            }
+        }
+        ServerOp::DeleteChannel(channel_id) => {
+            if queries::email::find_purpose(conn, *channel_id)
+                .await?
+                .is_some()
+            {
+                return refuse(
+                    "The host needs this channel, unless it is the forum of a \
+                     mailbox that you remove from the settings first",
+                );
+            }
+        }
         ServerOp::UpdateThread { thread_id, update } => {
             if update.archived.is_some() {
                 queries::outgoing_emails::want_archived(
@@ -255,7 +295,8 @@ async fn apply(
                         text_channel_id,
                     ));
                 }
-                ServerChannelContent::Category => {}
+                ServerChannelContent::Category
+                | ServerChannelContent::Document => {}
             }
             Ok(outcome)
         }
@@ -267,6 +308,17 @@ async fn apply(
             .await?;
             Ok(Outcome::new(
                 ServerOutput::Channel(channel.clone()),
+                channel_upserted(channel),
+            ))
+        }
+
+        ServerOp::UpdateDocument { channel_id, update } => {
+            let (document, channel) = queries::channels::update_document(
+                conn, host, server_id, channel_id, &update,
+            )
+            .await?;
+            Ok(Outcome::new(
+                ServerOutput::Document(document),
                 channel_upserted(channel),
             ))
         }
@@ -648,7 +700,7 @@ async fn create_thread(
             )
             .await;
         }
-        ServerChannelContent::Category => {
+        ServerChannelContent::Category | ServerChannelContent::Document => {
             return Err(bad_request(
                 "Threads can only start in text channels or forums",
             ));

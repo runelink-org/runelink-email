@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT CASE\n            WHEN settings_channel_id = $1 THEN 'settings' ELSE 'status'\n        END AS \"purpose!: ChannelPurpose\"\n        FROM email_servers\n        WHERE settings_channel_id = $1 OR status_channel_id = $1\n        UNION ALL\n        SELECT 'mailbox'\n        FROM mailboxes m JOIN email_servers s ON s.server_id = m.server_id\n        WHERE m.forum_channel_id = $1 AND s.settings -> 'mailboxes'\n            @> jsonb_build_array(jsonb_build_object('address', m.address));\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "purpose!: ChannelPurpose",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7390ffdf740eb6123bad7d8b8763bab8e2859450edf3b13d77dc49e0a1e0c20f"
+}

@@ -120,9 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log::info!("Migrations are up to date for {}.", config.public_host());
 
         tokio::spawn(auth_service::run_expiry(app_state.clone()));
-        for mailbox in &config.mailboxes {
-            tokio::spawn(email::run(app_state.clone(), mailbox.clone()));
-        }
+        tokio::spawn(email::run(app_state.clone()));
 
         let app = api::router().with_state(app_state);
 

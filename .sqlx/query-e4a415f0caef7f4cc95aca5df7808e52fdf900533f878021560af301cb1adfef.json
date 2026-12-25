@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT EXISTS (\n            SELECT 1 FROM outgoing_emails WHERE message_id = ANY($1)\n            UNION ALL\n            SELECT 1 FROM emails WHERE message_id = ANY($1)\n        ) AS \"is_email!\";\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_email!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e4a415f0caef7f4cc95aca5df7808e52fdf900533f878021560af301cb1adfef"
+}

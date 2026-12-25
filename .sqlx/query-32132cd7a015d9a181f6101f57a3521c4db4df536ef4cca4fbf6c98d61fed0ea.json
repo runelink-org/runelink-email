@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE email_servers SET settings = $2, saved_at = NOW()\n        WHERE server_id = $1;\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "32132cd7a015d9a181f6101f57a3521c4db4df536ef4cca4fbf6c98d61fed0ea"
+}

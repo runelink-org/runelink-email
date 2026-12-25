@@ -33,6 +33,12 @@ pub async fn create(
                     "Session missing user identity for server creation".into(),
                 )
             })?;
+            if !state.config.users.contains(&user_ref) {
+                return Err(ApiError::AuthError(format!(
+                    "The config of this host doesn't let {user_ref} create \
+                     servers"
+                )));
+            }
             if state.config.locality(&user_ref.host).is_remote() {
                 let user = users::get_by_ref(state, user_ref.clone()).await?;
                 state
@@ -40,14 +46,18 @@ pub async fn create(
                     .upsert_remote_user(user, Authorization::host())
                     .await?;
             }
-            state
+            let new_server = NewServer {
+                visibility: ServerVisibility::Private,
+                discoverable: Some(false),
+                default_channels: false,
+                ..new_server.clone()
+            };
+            let server = state
                 .actors
-                .create_server(
-                    new_server.clone(),
-                    user_ref,
-                    session.authorization(),
-                )
-                .await
+                .create_server(new_server, user_ref, session.authorization())
+                .await?;
+            crate::email::settings::create(state, server.id).await?;
+            Ok(server)
         }
         // The peer's updates for the server and its creator's membership
         // cache them here, and are only accepted because of the pending join.
@@ -335,9 +345,9 @@ pub mod auth {
             Req::ServerAdmin(server_ref).federated_only()
         }
 
-        /// This host only has the servers of its mailboxes.
+        /// Only the users that the config lists, which `create` checks.
         pub fn create() -> Req {
-            Req::Never
+            Req::Always.federated_only()
         }
 
         pub fn get_with_channels(server_ref: ServerRef) -> Req {

@@ -25,25 +25,29 @@ use lettre::{
         extension::ClientId,
     },
 };
-use runelink_types::{metadata::Metadata, thread::NewServerThread};
+use runelink_types::{
+    channel::ServerChannelId, metadata::Metadata, server::ServerRole,
+    thread::NewServerThread, user::UserRef,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    EmailError, EmailResult, Syncer,
-    config::MailboxConfig,
+    EmailError, EmailResult, MAX_ERROR_CHARS, Syncer,
     imap::{Connection, Folder, FolderKind, ImapError},
     names_of,
     parse::{self, Address},
+    settings::MailboxConfig,
     uid_validity,
 };
 use crate::{
     error::{ApiError, ApiResult},
     queries::{
         self,
-        email::Mailbox,
+        email::{ChannelPurpose, Mailbox},
         outgoing_emails::{Outgoing, Request, Status},
     },
     state::AppState,
@@ -67,7 +71,6 @@ const SAVE_DELAY: Duration = Duration::seconds(15);
 const TOO_SLOW: &str = "the server took too long to answer";
 
 const MAX_RECIPIENTS: usize = 50;
-const MAX_ERROR_CHARS: usize = 500;
 /// Lines of headers can have at most 998, and an ID can't be split.
 const MAX_ID_BYTES: usize = 900;
 
@@ -123,11 +126,22 @@ pub fn check_metadata(metadata: Option<&Metadata>) -> ApiResult<()> {
     }
 }
 
-/// Refuse to start posts that aren't emails to someone.
-pub fn check_new_post(new_thread: &NewServerThread) -> ApiResult<()> {
+/// Refuse to start posts in a mailbox that aren't emails to someone.
+pub async fn check_new_post(
+    state: &AppState,
+    channel_id: ServerChannelId,
+    new_thread: &NewServerThread,
+) -> ApiResult<()> {
+    let first_message = new_thread.first_message.as_ref();
+    check_metadata(first_message.and_then(|it| it.metadata.as_ref()))?;
     let starter = new_thread.starter_message.as_ref();
     let metadata = starter.and_then(|starter| starter.metadata.as_ref());
     check_metadata(metadata)?;
+    let purpose =
+        queries::email::find_purpose(&*state.db_pool, channel_id).await?;
+    if purpose != Some(ChannelPurpose::Mailbox) {
+        return Ok(());
+    }
     let has_recipient = metadata
         .and_then(|metadata| metadata.get("email")?.get("to")?.as_array())
         .is_some_and(|to| !to.is_empty());
@@ -143,22 +157,29 @@ pub fn check_new_post(new_thread: &NewServerThread) -> ApiResult<()> {
 struct Sender {
     state: AppState,
     config: MailboxConfig,
+    /// When the settings with this config were saved.
+    saved_at: OffsetDateTime,
     mailbox: Mailbox,
 }
 
-/// Send what members ask for from a mailbox for as long as the host runs.
+/// Send what members ask for from a mailbox until `stop` changes.
 pub(super) async fn run(
     state: AppState,
     config: MailboxConfig,
+    saved_at: OffsetDateTime,
     mailbox: Mailbox,
+    mut stop: watch::Receiver<()>,
 ) {
     let sender = Sender {
         state,
         config,
+        saved_at,
         mailbox,
     };
-    loop {
-        tokio::time::sleep(INTERVAL).await;
+    while tokio::time::timeout(INTERVAL, stop.changed())
+        .await
+        .is_err()
+    {
         if let Err(error) = sender.pass().await {
             let address = &sender.config.address;
             log::error!("Failed to send emails from {address}: {error}");
@@ -195,7 +216,7 @@ impl Sender {
     async fn get(&self, status: Status) -> ApiResult<Vec<Outgoing>> {
         queries::outgoing_emails::get_by_status(
             &*self.state.db_pool,
-            self.mailbox.server_id,
+            self.mailbox.forum_channel_id,
             status,
         )
         .await
@@ -231,7 +252,7 @@ impl Sender {
         let pool = &*self.state.db_pool;
         for request in queries::outgoing_emails::get_requests(
             pool,
-            self.mailbox.server_id,
+            self.mailbox.forum_channel_id,
             UNDO_TIME,
         )
         .await?
@@ -275,6 +296,12 @@ impl Sender {
         request: &Request,
         outgoing: &mut Outgoing,
     ) -> ApiResult<Value> {
+        // Such as while the mailbox wasn't in the settings
+        if OffsetDateTime::now_utc() - request.updated_at > RETRY_FOR {
+            return Err(bad_request(
+                "It waited for more than a day, so edit it to send it",
+            ));
+        }
         let pool = &*self.state.db_pool;
         let address = &*self.config.address;
         let instructions =
@@ -331,13 +358,16 @@ impl Sender {
             None => parse::clean_line(&request.title, parse::MAX_SUBJECT_CHARS),
         };
         let from = Contact::new(
-            self.config.smtp.as_ref().and_then(|smtp| smtp.name.clone()),
+            self.config.name.clone(),
             address.parse::<SmtpAddress>().map_err(|error| {
                 bad_request(format!("Can't send from {address}: {error}"))
             })?,
         );
-        let can_send = self.config.can_send(&request.author);
-        outgoing.is_draft = instructions.action == Action::Draft || !can_send;
+        outgoing.is_draft = instructions.action == Action::Draft
+            || !self.can_send(&request.author).await?;
+        if !outgoing.is_draft && self.config.smtp.is_none() {
+            return Err(bad_request("The mailbox's settings have no `smtp`"));
+        }
         // The mailbox may have an earlier draft, from before an edit
         let header_id = format!(
             "{}.{}@{}",
@@ -397,6 +427,18 @@ impl Sender {
         }))
     }
 
+    /// Only admins can. What others want to send is saved as a draft.
+    async fn can_send(&self, author: &UserRef) -> ApiResult<bool> {
+        let server_id = self.mailbox.server_id;
+        let role = queries::memberships::find_role(
+            &*self.state.db_pool,
+            server_id,
+            author,
+        )
+        .await?;
+        Ok(role == Some(ServerRole::Admin))
+    }
+
     /// Send the emails that are ready.
     async fn send(&self) -> ApiResult<()> {
         let mut ready = self.get(Status::Ready).await?;
@@ -407,23 +449,24 @@ impl Sender {
                 self.note_unsent(outgoing, Status::Failed, error).await?;
                 continue;
             }
-            // The config may have changed since it was written
+            // They may not be an admin any more
             let message = queries::messages::get_by_id(
                 &*self.state.db_pool,
                 self.state.config.public_host(),
                 outgoing.message_id,
             )
             .await?;
-            if !message
-                .author
-                .is_some_and(|it| self.config.can_send(&it.as_ref()))
-            {
+            let can_send = match message.author {
+                Some(author) => self.can_send(&author.as_ref()).await?,
+                None => false,
+            };
+            if !can_send {
                 let error = "Its author can't send emails from here any more";
                 self.note_unsent(outgoing, Status::Failed, error).await?;
                 continue;
             }
-            match self.connect().await {
-                Ok(connection) => self.send_email(connection, outgoing).await?,
+            let connection = match self.connect().await {
+                Ok(connection) => connection,
                 // Trying a wrong password often can lock the account, so the
                 // others wait too
                 Err(error) => {
@@ -433,35 +476,40 @@ impl Sender {
                     }
                     break;
                 }
+            };
+            // Connecting can take a while, so the message, its author's role, or
+            // the settings may have changed, which the next pass sees
+            if !queries::outgoing_emails::claim(
+                &*self.state.db_pool,
+                outgoing,
+                self.saved_at,
+            )
+            .await?
+            {
+                break;
             }
+            self.send_email(connection, outgoing).await?;
         }
         Ok(())
     }
 
     /// Connect to the server to send with, and log in.
     async fn connect(&self) -> Result<AsyncSmtpConnection, String> {
-        let imap = &self.config.imap;
         let smtp = self.config.smtp.as_ref().ok_or("smtp isn't set")?;
-        let password_file =
-            smtp.password_file.as_ref().unwrap_or(&imap.password_file);
-        let password = tokio::fs::read_to_string(password_file)
+        let credentials =
+            Credentials::new(smtp.username.clone(), smtp.password.clone());
+        let addresses = self
+            .state
+            .peer_policy
+            .lookup((&*smtp.host, smtp.port))
             .await
-            .map_err(|error| format!("can't read the password: {error}"))?;
-        let username = smtp
-            .username
-            .as_ref()
-            .or(imap.username.as_ref())
-            .unwrap_or(&self.config.address);
-        let credentials = Credentials::new(
-            username.clone(),
-            password.trim_end_matches(['\r', '\n']).into(),
-        );
+            .map_err(|error| error.to_string())?;
         let connected = async {
             let tls = || TlsParameters::new(smtp.host.clone());
             let is_wrapped = !smtp.insecure && smtp.port == 465;
             let name = ClientId::default();
             let mut connection = AsyncSmtpConnection::connect_tokio1(
-                (&*smtp.host, smtp.port),
+                &*addresses,
                 None,
                 &name,
                 is_wrapped.then(tls).transpose()?,
@@ -494,11 +542,6 @@ impl Sender {
             .map_err(invalid_address)?;
         let envelope = Envelope::new(Some(from), recipients)
             .map_err(|error| ApiError::Internal(error.to_string()))?;
-        if !queries::outgoing_emails::claim(&*self.state.db_pool, outgoing)
-            .await?
-        {
-            return Ok(());
-        }
         let sent = tokio::time::timeout(
             SEND_TIMEOUT,
             connection.send(&envelope, &outgoing.content),
@@ -547,11 +590,14 @@ impl Syncer {
         folders: &[Folder],
     ) -> EmailResult<()> {
         let pool = &*self.state.db_pool;
-        let server_id = self.mailbox.server_id;
+        let forum_channel_id = self.mailbox.forum_channel_id;
         for status in [Status::Ready, Status::Sent] {
-            for outgoing in
-                queries::outgoing_emails::get_by_status(pool, server_id, status)
-                    .await?
+            for outgoing in queries::outgoing_emails::get_by_status(
+                pool,
+                forum_channel_id,
+                status,
+            )
+            .await?
             {
                 if outgoing.is_draft || status == Status::Sent {
                     self.save(connection, folders, &outgoing).await?;

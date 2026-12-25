@@ -1,8 +1,12 @@
 //! Messages to send as emails, and posts to close or reopen in the mailbox.
 
 use runelink_types::{
-    channel::TextChannelId, host::Host, message::MessageId, metadata::Metadata,
-    server::ServerId, thread::ServerThreadId, user::UserRef,
+    channel::{ServerChannelId, TextChannelId},
+    host::Host,
+    message::MessageId,
+    metadata::Metadata,
+    thread::ServerThreadId,
+    user::UserRef,
 };
 use serde_json::Value;
 use sqlx::{PgConnection, PgExecutor, types::Json};
@@ -31,7 +35,7 @@ pub struct Request {
 /// those can still change.
 pub async fn get_requests(
     executor: impl PgExecutor<'_>,
-    server_id: ServerId,
+    forum_channel_id: ServerChannelId,
     unchanged_for: Duration,
 ) -> ApiResult<Vec<Request>> {
     let rows = sqlx::query!(
@@ -45,7 +49,7 @@ pub async fn get_requests(
         JOIN server_threads t
             ON t.text_channel_id = m.text_channel_id
             OR t.starter_message_id = m.id
-        WHERE t.server_id = $1
+        WHERE t.parent_channel_id = $1
             AND t.title IS NOT NULL
             AND m.metadata -> 'email' ? 'action'
             AND m.author_name IS NOT NULL
@@ -76,7 +80,7 @@ pub async fn get_requests(
         ORDER BY m.created_at
         LIMIT 20;
         "#,
-        server_id.as_uuid(),
+        forum_channel_id.as_uuid(),
         unchanged_for.as_seconds_f64(),
     )
     .fetch_all(executor)
@@ -206,7 +210,7 @@ pub async fn insert(
 /// were tried already come last, so that they don't hold up the others.
 pub async fn get_by_status(
     executor: impl PgExecutor<'_>,
-    server_id: ServerId,
+    forum_channel_id: ServerChannelId,
     status: Status,
 ) -> ApiResult<Vec<Outgoing>> {
     let emails = sqlx::query_as!(
@@ -220,11 +224,11 @@ pub async fn get_by_status(
         JOIN server_threads t
             ON t.text_channel_id = m.text_channel_id
             OR t.starter_message_id = m.id
-        WHERE t.server_id = $1 AND o.status = $2
+        WHERE t.parent_channel_id = $1 AND o.status = $2
             AND o.next_attempt_at <= NOW()
         ORDER BY o.next_attempt_at, m.created_at;
         "#,
-        server_id.as_uuid(),
+        forum_channel_id.as_uuid(),
         status as Status,
     )
     .fetch_all(executor)
@@ -233,11 +237,12 @@ pub async fn get_by_status(
 }
 
 /// Take an email that is ready, right before it is sent. Returns whether it
-/// could be, which it can't once its message changed or was deleted, or its
-/// author's account was.
+/// could be, which it can't once its message changed or was deleted, its author
+/// isn't an admin any more, or the settings were saved after `saved_at`.
 pub async fn claim(
     executor: impl PgExecutor<'_>,
     outgoing: &Outgoing,
+    saved_at: OffsetDateTime,
 ) -> ApiResult<bool> {
     let result = sqlx::query!(
         r#"
@@ -247,12 +252,16 @@ pub async fn claim(
         JOIN server_threads t
             ON t.text_channel_id = m.text_channel_id
             OR t.starter_message_id = m.id
+        JOIN email_servers s ON s.server_id = t.server_id
+        JOIN server_users u ON u.server_id = t.server_id
+            AND u.user_name = m.author_name AND u.user_host = m.author_host
         WHERE o.message_id = $1 AND o.created_at = $2 AND o.status = 'ready'
             AND m.id = o.message_id AND m.deleted_at IS NULL
-            AND m.author_name IS NOT NULL;
+            AND u.role = 'admin' AND s.saved_at = $3;
         "#,
         outgoing.message_id.as_uuid(),
         outgoing.created_at,
+        saved_at,
     )
     .execute(executor)
     .await?;
@@ -319,7 +328,7 @@ pub async fn annotate(
 /// with this ID.
 pub async fn find_sent(
     executor: impl PgExecutor<'_>,
-    server_id: ServerId,
+    forum_channel_id: ServerChannelId,
     header_id: &str,
 ) -> ApiResult<Option<Outgoing>> {
     let email = sqlx::query_as!(
@@ -333,11 +342,11 @@ pub async fn find_sent(
         JOIN server_threads t
             ON t.text_channel_id = m.text_channel_id
             OR t.starter_message_id = m.id
-        WHERE o.header_id = $1 AND t.server_id = $2 AND NOT o.is_draft
+        WHERE o.header_id = $1 AND t.parent_channel_id = $2 AND NOT o.is_draft
             AND o.status IN ('sending', 'unknown', 'sent', 'done');
         "#,
         header_id,
-        server_id.as_uuid(),
+        forum_channel_id.as_uuid(),
     )
     .fetch_optional(executor)
     .await?;
@@ -360,7 +369,7 @@ pub async fn upsert_chain(
             JOIN server_threads t
                 ON t.text_channel_id = m.text_channel_id
                 OR t.starter_message_id = m.id
-            JOIN mailboxes b ON b.server_id = t.server_id
+            JOIN mailboxes b ON b.forum_channel_id = t.parent_channel_id
             WHERE o.message_id = $1
             -- So that this returns the ID
             ON CONFLICT (thread_id) DO UPDATE SET mailbox = EXCLUDED.mailbox
@@ -413,6 +422,8 @@ pub async fn check_changeable(
         r#"
         SELECT EXISTS (
             SELECT 1 FROM outgoing_emails WHERE message_id = ANY($1)
+            UNION ALL
+            SELECT 1 FROM emails WHERE message_id = ANY($1)
         ) AS "is_email!";
         "#,
         message_ids,
@@ -445,21 +456,6 @@ pub async fn check_deletable(
     )
     .fetch_all(&mut *conn)
     .await?;
-    let is_in_mailbox = sqlx::query_scalar!(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM emails WHERE message_id = ANY($1)
-        ) AS "is_in_mailbox!";
-        "#,
-        &message_ids,
-    )
-    .fetch_one(&mut *conn)
-    .await?;
-    if is_in_mailbox {
-        return Err(ApiError::Conflict(
-            "This post has emails, so delete them in the mailbox".into(),
-        ));
-    }
     check_changeable(conn, &message_ids, true).await
 }
 
