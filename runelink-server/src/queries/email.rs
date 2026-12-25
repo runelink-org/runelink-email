@@ -25,7 +25,7 @@ pub struct Mailbox {
     pub server_id: ServerId,
     pub forum_channel_id: ServerChannelId,
     pub synced_since: Date,
-    pub imap_host: String,
+    pub imap_account: String,
 }
 
 pub async fn find_mailbox(
@@ -35,7 +35,7 @@ pub async fn find_mailbox(
     let mailbox = sqlx::query_as!(
         Mailbox,
         r#"
-        SELECT address, server_id, forum_channel_id, synced_since, imap_host
+        SELECT address, server_id, forum_channel_id, synced_since, imap_account
         FROM mailboxes
         WHERE address = $1;
         "#,
@@ -53,7 +53,7 @@ pub async fn insert_mailbox(
     sqlx::query!(
         r#"
         INSERT INTO mailboxes (
-            address, server_id, forum_channel_id, synced_since, imap_host
+            address, server_id, forum_channel_id, synced_since, imap_account
         )
         VALUES ($1, $2, $3, $4, $5);
         "#,
@@ -61,7 +61,7 @@ pub async fn insert_mailbox(
         mailbox.server_id.as_uuid(),
         mailbox.forum_channel_id.as_uuid(),
         mailbox.synced_since,
-        mailbox.imap_host,
+        mailbox.imap_account,
     )
     .execute(executor)
     .await?;
@@ -70,24 +70,24 @@ pub async fn insert_mailbox(
 
 /// Forget a mailbox's folders if it moved to another provider, since the UIDs
 /// there mean other emails.
-pub async fn update_imap_host(
+pub async fn update_imap_account(
     executor: impl PgExecutor<'_>,
     mailbox: &str,
-    imap_host: &str,
+    imap_account: &str,
 ) -> ApiResult<()> {
     sqlx::query!(
         r#"
         WITH moved AS (
             UPDATE mailboxes
-            SET imap_host = $2
-            WHERE address = $1 AND imap_host <> $2
+            SET imap_account = $2
+            WHERE address = $1 AND imap_account <> $2
             RETURNING address
         )
         DELETE FROM email_folders
         WHERE mailbox IN (SELECT address FROM moved);
         "#,
         mailbox,
-        imap_host,
+        imap_account,
     )
     .execute(executor)
     .await?;
@@ -331,7 +331,9 @@ pub struct PendingEmail {
     pub sent: bool,
 }
 
-/// The next emails to post, oldest first, after those up to `after`.
+/// The next emails to post, oldest first, after those up to `after`. One that
+/// also arrived elsewhere waits for its copy in a folder of sent emails, which
+/// shows who it is from.
 pub async fn get_pending(
     executor: impl PgExecutor<'_>,
     mailbox: &str,
@@ -356,6 +358,17 @@ pub async fn get_pending(
             AND (
                 $3::TIMESTAMPTZ IS NULL
                 OR (received_at, id) > ($3, $4::UUID)
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM emails o
+                JOIN email_copies c ON c.email_id = o.id
+                WHERE o.mailbox = $1 AND o.header_id = e.header_id
+                    AND o.text_hash = e.text_hash AND o.id <> e.id
+                    AND o.content IS NOT NULL AND c.folder = ANY($2)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM email_copies own
+                        WHERE own.email_id = e.id AND own.folder = ANY($2)
+                    )
             )
         ORDER BY received_at, id
         LIMIT $5;

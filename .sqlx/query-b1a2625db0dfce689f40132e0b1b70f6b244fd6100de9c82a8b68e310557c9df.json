@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH moved AS (\n            UPDATE mailboxes\n            SET imap_account = $2\n            WHERE address = $1 AND imap_account <> $2\n            RETURNING address\n        )\n        DELETE FROM email_folders\n        WHERE mailbox IN (SELECT address FROM moved);\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1a2625db0dfce689f40132e0b1b70f6b244fd6100de9c82a8b68e310557c9df"
+}

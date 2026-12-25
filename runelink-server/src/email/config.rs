@@ -19,7 +19,19 @@ pub struct MailboxConfig {
     /// The name that the mail provider gives itself in the
     /// `Authentication-Results` headers it adds, such as `mx.google.com`.
     pub authserv_id: Option<String>,
+    /// What folders are for, if the mail provider doesn't say so and their
+    /// names aren't English.
+    #[serde(default)]
+    pub folders: FolderNames,
     pub imap: ImapConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FolderNames {
+    pub sent: Option<String>,
+    /// Not synced, and neither are the folders in them.
+    pub excluded: Vec<String>,
 }
 
 fn default_history_days() -> u16 {
@@ -64,6 +76,13 @@ impl MailboxConfig {
             self.users.iter().find(|user| parse_user(user).is_none())
         {
             return invalid(&format!("`{user}` isn't a user (name@host)"));
+        }
+        if self
+            .authserv_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.contains(char::is_whitespace))
+        {
+            return invalid("authserv_id must be a name");
         }
         if self.imap.insecure && !is_this_machine(&self.imap.host) {
             return invalid("insecure only works for this machine");

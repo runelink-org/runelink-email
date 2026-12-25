@@ -7,7 +7,8 @@ use async_imap::{
     error::Error,
     extensions::idle::IdleResponse,
     imap_proto::{
-        AttributeValue, MailboxDatum, NameAttribute, Response, Status,
+        AttributeValue, MailboxDatum, NameAttribute, Response, ResponseCode,
+        Status,
     },
 };
 use base64::{Engine as _, alphabet::Alphabet, engine};
@@ -18,7 +19,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, rustls};
 
-use super::config::ImapConfig;
+use super::config::{FolderNames, ImapConfig};
 
 /// How long the server may take over a command, or over a batch of emails.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -38,22 +39,25 @@ pub enum ImapError {
     Login(String),
     #[error("the server took too long to answer")]
     Timeout,
+    #[error("the server doesn't list an inbox")]
+    NoInbox,
     // Some errors have everything that was read
     #[error("{:.300}", .0.to_string())]
     Imap(#[from] Error),
 }
 
 impl ImapError {
-    /// Whether the server answered that it won't do it.
+    /// Whether the server answered that it won't do it, which leaves the
+    /// connection usable.
     pub fn is_refusal(&self) -> bool {
-        matches!(self, Self::Imap(Error::No(_)))
+        matches!(self, Self::Imap(Error::No(_) | Error::Bad(_)))
     }
 
     /// Whether the server answered with something that can't be read, which
     /// trying again won't change.
     pub fn is_unreadable(&self) -> bool {
         match self {
-            Self::Imap(Error::Parse(_) | Error::Bad(_) | Error::No(_)) => true,
+            Self::Imap(Error::Parse(_)) => true,
             // Responses that the parser refuses
             Self::Imap(Error::Io(error)) => {
                 error.kind() == std::io::ErrorKind::Other
@@ -101,7 +105,6 @@ pub struct FolderState {
 
 pub struct Headers {
     pub uid: u32,
-    pub size: u32,
     pub raw: Vec<u8>,
 }
 
@@ -115,6 +118,8 @@ pub struct RawEmail {
 pub struct Connection {
     session: Session<Box<dyn Stream>>,
     can_idle: bool,
+    /// Whether the server says what folders are for if it is asked to.
+    has_special_use: bool,
 }
 
 async fn limited<T, E: Into<ImapError>>(
@@ -159,15 +164,24 @@ impl Connection {
         let capabilities = limited(TIMEOUT, session.capabilities()).await?;
         Ok(Self {
             can_idle: capabilities.has_str("IDLE"),
+            has_special_use: capabilities.has_str("SPECIAL-USE")
+                && capabilities.has_str("LIST-EXTENDED"),
             session,
         })
     }
 
     /// The folders to sync, without drafts, spam, and trash.
-    pub async fn folders(&mut self) -> ImapResult<Vec<Folder>> {
+    pub async fn folders(
+        &mut self,
+        names: &FolderNames,
+    ) -> ImapResult<Vec<Folder>> {
         let mut excluded = Vec::new();
+        let mut command = String::from("LIST \"\" \"*\"");
+        if self.has_special_use {
+            command.push_str(" RETURN (SPECIAL-USE)");
+        }
         let mut folders = self
-            .run(TIMEOUT, "LIST \"\" \"*\"".into(), |response| {
+            .run(TIMEOUT, command, |response| {
                 let Response::MailboxData(MailboxDatum::List(list)) = response
                 else {
                     return None;
@@ -176,9 +190,18 @@ impl Connection {
                 let name =
                     list.name.replace("\\\\", "\\").replace("\\\"", "\"");
                 let title = decode_folder_name(&name);
-                let delimiter = list.delimiter.as_deref();
-                let kind =
-                    folder_kind(&title, delimiter, &list.name_attributes);
+                let delimiter = list
+                    .delimiter
+                    .as_deref()
+                    .map(|delimiter| delimiter.replace("\\\\", "\\"));
+                let delimiter = delimiter.as_deref();
+                let kind = if names.excluded.contains(&title) {
+                    FolderKind::Excluded
+                } else if names.sent.as_ref() == Some(&title) {
+                    FolderKind::Sent
+                } else {
+                    folder_kind(&title, delimiter, &list.name_attributes)
+                };
                 if let (FolderKind::Excluded, Some(delimiter)) =
                     (kind, delimiter)
                 {
@@ -191,19 +214,12 @@ impl Connection {
             !matches!(folder.kind, FolderKind::Excluded | FolderKind::Unused)
                 && !excluded.iter().any(|name| folder.name.starts_with(name))
         });
-        // Every mailbox has one, so emails would seem to be deleted
-        if !folders
-            .iter()
-            .any(|folder| folder.kind == FolderKind::Inbox)
-        {
-            return Err(Error::No("the inbox isn't listed".into()).into());
-        }
         Ok(folders)
     }
 
     /// Run a command, and collect what is in its responses. The library's own
-    /// methods for commands with many responses take a refusal, or a
-    /// connection that ends early, for having no more of them.
+    /// methods take a connection that ends early, and some also a refusal, for
+    /// having no more of them.
     async fn run<T>(
         &mut self,
         timeout: Duration,
@@ -236,14 +252,44 @@ impl Connection {
         .await
     }
 
+    /// Open a folder read-only, returning how many emails it has and what its
+    /// UIDs are valid for.
+    async fn examine(&mut self, folder: &Folder) -> ImapResult<(u32, u32)> {
+        if folder.name.contains(|c: char| c.is_control()) {
+            return Err(Error::No("its name can't be sent".into()).into());
+        }
+        let name = folder.name.replace('\\', "\\\\").replace('"', "\\\"");
+        let mut exists = None;
+        let mut uid_validity = None;
+        self.run(TIMEOUT, format!("EXAMINE \"{name}\""), |response| {
+            match response {
+                Response::MailboxData(MailboxDatum::Exists(count)) => {
+                    exists = Some(*count);
+                }
+                Response::Data { outcome, .. } => {
+                    if let Some(ResponseCode::UidValidity(validity)) =
+                        outcome.code
+                    {
+                        uid_validity = Some(validity);
+                    }
+                }
+                _ => {}
+            }
+            None::<()>
+        })
+        .await?;
+        exists.zip(uid_validity).ok_or_else(|| {
+            Error::Bad("the server didn't say what is in it".into()).into()
+        })
+    }
+
     /// Open a folder and find its emails that arrived since a date.
     pub async fn open_folder(
         &mut self,
         folder: &Folder,
         since: Date,
     ) -> ImapResult<FolderState> {
-        let mailbox =
-            limited(TIMEOUT, self.session.examine(&folder.name)).await?;
+        let (exists, uid_validity) = self.examine(folder).await?;
         let since = since
             .format(format_description!(
                 "[day padding:none]-[month repr:short]-[year]"
@@ -252,14 +298,14 @@ impl Connection {
         let mut uids = HashSet::new();
         let mut seen = HashSet::new();
         // Some servers refuse to search an empty folder
-        if mailbox.exists > 0 {
+        if exists > 0 {
             // Folders with every email have drafts too
             let query = format!("SINCE {since} UNDELETED UNDRAFT");
             seen = self.search(&format!("{query} SEEN")).await?;
             uids = self.search(&query).await?;
         }
         Ok(FolderState {
-            uid_validity: mailbox.uid_validity.unwrap_or_default(),
+            uid_validity,
             uids,
             seen,
         })
@@ -282,17 +328,11 @@ impl Connection {
     /// The headers of emails in the open folder. Emails that are gone are
     /// left out.
     pub async fn headers(&mut self, uids: &[u32]) -> ImapResult<Vec<Headers>> {
-        let query = format!(
-            "(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"
-        );
+        let query = format!("(UID BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)");
         self.fetch(uids, &query, |values| {
             Some(Headers {
                 uid: find(values, |value| match value {
                     AttributeValue::Uid(uid) => Some(*uid),
-                    _ => None,
-                })?,
-                size: find(values, |value| match value {
-                    AttributeValue::Rfc822Size(size) => Some(*size),
                     _ => None,
                 })?,
                 raw: find(values, body_section)?,
@@ -306,7 +346,6 @@ impl Connection {
         &mut self,
         headers: &Headers,
     ) -> ImapResult<Option<RawEmail>> {
-        let is_cut_off = headers.size > MAX_EMAIL_BYTES;
         let query =
             format!("(UID INTERNALDATE BODY.PEEK[]<0.{MAX_EMAIL_BYTES}>)");
         let emails = self
@@ -315,11 +354,12 @@ impl Connection {
                     AttributeValue::InternalDate(date) => parse_date(date),
                     _ => None,
                 })?;
+                let raw = find(values, body_section)?;
                 Some(RawEmail {
                     // Later emails can't be posted before one from the future
                     received_at: received_at.min(OffsetDateTime::now_utc()),
-                    raw: find(values, body_section)?,
-                    is_cut_off,
+                    is_cut_off: raw.len() >= MAX_EMAIL_BYTES as usize,
+                    raw,
                 })
             })
             .await?;
@@ -354,7 +394,7 @@ impl Connection {
             tokio::time::sleep(timeout).await;
             return Ok((self, false));
         }
-        limited(TIMEOUT, self.session.examine(&folder.name)).await?;
+        self.examine(folder).await?;
         let mut idle = self.session.idle();
         limited(TIMEOUT, idle.init()).await?;
         let (response, _interrupt) = idle.wait_with_timeout(timeout);

@@ -9,7 +9,7 @@ CREATE TABLE mailboxes (
     -- passes, so an email that was synced never leaves the range.
     synced_since DATE NOT NULL,
     -- Where the UIDs of its emails are from
-    imap_host TEXT NOT NULL
+    imap_account TEXT NOT NULL
 );
 
 -- Users that stand for the addresses that emails came from. Their names end

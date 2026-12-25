@@ -62,6 +62,8 @@ impl Syncer {
                 // is tried again the next time
                 if let Err(error) = self.post_email(email).await {
                     log::error!("Failed to post email {id}: {error}");
+                    // It may only be missing from the records
+                    self.record_interrupted().await?;
                 }
             }
         }
@@ -115,20 +117,9 @@ impl Syncer {
         } = pending;
         let pool = &*self.state.db_pool;
         let mailbox = &self.mailbox;
-        // Its copy among the sent emails may be saved after others arrive
-        if !sent
-            && email.from.address == mailbox.address
-            && OffsetDateTime::now_utc() - received_at < SENT_DELAY
-        {
-            return Ok(());
-        }
-        if !sent
-            && let Some(chain_id) = queries::email::find_first_arrival(
-                pool,
-                &mailbox.address,
-                &email,
-            )
-            .await?
+        if let Some(chain_id) =
+            queries::email::find_first_arrival(pool, &mailbox.address, &email)
+                .await?
         {
             let mut conn = pool.acquire().await?;
             return queries::email::update_posted(
@@ -140,8 +131,17 @@ impl Syncer {
             )
             .await;
         }
+        // Its copy among the sent emails may be saved after others arrive
+        if !sent
+            && email.from.address == mailbox.address
+            && OffsetDateTime::now_utc() - received_at < SENT_DELAY
+        {
+            return Ok(());
+        }
         let author = if sent {
             email.metadata.insert("sent".into(), json!(true));
+            // Nobody checks these
+            email.metadata.remove("dmarc");
             self.owner.clone()
         } else {
             self.sender(&email.from).await?
@@ -227,7 +227,11 @@ impl Syncer {
                 let texts =
                     queries::email::get_texts(pool, chain.id, QUOTABLE_EMAILS)
                         .await?;
-                parse::is_known_quote(quote, &texts)
+                parse::is_known_quote(
+                    quote,
+                    email.subject.as_deref().unwrap_or_default(),
+                    &texts,
+                )
             }
             None => false,
         };
@@ -323,6 +327,13 @@ impl Syncer {
                 "Unverified sender".into(),
             ];
         }
+        if !address.is_ascii() {
+            // Such as with a Cyrillic "а", to look like another address
+            return vec![
+                format!("Not only ASCII: {address}"),
+                "Unknown sender".into(),
+            ];
+        }
         let mut names = name
             // Which would look like the address
             .filter(|name| !name.contains(['@', '＠', '﹫']))
@@ -346,13 +357,21 @@ impl Syncer {
         let Some(synced_at) = self.synced_at else {
             return Ok(());
         };
+        if self.may_miss_emails() {
+            return Ok(());
+        }
         for email in
             queries::email::get_deleted(pool, address, synced_at - MISSING_FOR)
                 .await?
         {
-            if let Some((message_id, text_channel_id)) = email.message
-                && !queries::email::give_message(pool, email.id).await?
-            {
+            let mut tx = pool.begin().await?;
+            if queries::email::give_message(&mut *tx, email.id).await? {
+                queries::email::delete_email(&mut *tx, email.id).await?;
+                tx.commit().await?;
+                continue;
+            }
+            drop(tx);
+            if let Some((message_id, text_channel_id)) = email.message {
                 self.state
                     .actors
                     .delete_message(

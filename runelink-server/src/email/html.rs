@@ -16,13 +16,20 @@ use html5ever::{
 /// How much to read before looking at the time.
 const CHUNK_BYTES: usize = 4 * 1024;
 const MAX_QUOTE_DEPTH: usize = 5;
+/// Longer than any host name.
+const MAX_BASE_CHARS: usize = 300;
+/// More text than this is cut off anyway.
+const MAX_TEXT_BYTES: usize = 256 * 1024;
 
-/// Read HTML until a deadline, returning its text and whether that is all.
+/// Read HTML until a deadline or a lot of text, returning its text and whether that is all.
 pub fn to_text(html: &str, deadline: Instant) -> (String, bool) {
     let tokenizer =
         Tokenizer::new(Sink(RefCell::default()), Default::default());
     let mut rest = html;
-    while !rest.is_empty() && Instant::now() < deadline {
+    while !rest.is_empty()
+        && Instant::now() < deadline
+        && tokenizer.sink.0.borrow().text.len() < MAX_TEXT_BYTES
+    {
         let (chunk, after) =
             rest.split_at(rest.ceil_char_boundary(CHUNK_BYTES));
         rest = after;
@@ -105,14 +112,26 @@ impl Writer {
             "li" => self.bullet = true,
             "pre" => self.pre_depth += 1,
             "blockquote" => self.quote_depth += 1,
-            "a" => {
+            "a" | "area" => {
                 self.end_link();
                 self.link = attribute(tag, "href")
+                    .or_else(|| attribute(tag, "xlink:href"))
                     .and_then(|href| link_target(href, self.base.as_deref()))
                     .map(|target| (target, self.text.len()));
+                if &*tag.name == "area" {
+                    if let Some(description) = attribute(tag, "alt") {
+                        self.write(description);
+                    }
+                    self.end_link();
+                }
             }
+            // Only its host, since every link shows it
             "base" if self.base.is_none() => {
-                self.base = attribute(tag, "href").map(without_spaces);
+                self.base = attribute(tag, "href").map(|href| {
+                    let base = without_spaces(href);
+                    let host = base.split('/').take(3).collect::<Vec<_>>();
+                    host.join("/").chars().take(MAX_BASE_CHARS).collect()
+                });
             }
             "img" => {
                 if let Some(description) = attribute(tag, "alt") {
@@ -322,9 +341,21 @@ mod tests {
                 "Open it (https://a.b)\nc",
             ),
             ("<a href='https://a.b'><img src='x'></a>c", "https://a.b c"),
+            ("<area alt='a' href='//b.c'>d", "a (//b.c)d"),
+            ("<svg><a xlink:href='//b.c'>a</a></svg>", "a (//b.c)"),
         ] {
             assert_eq!(text_of(html), text, "{html}");
         }
+    }
+
+    #[test]
+    fn crafted_html_gives_little_text() {
+        let base = "b".repeat(70_000);
+        let html = format!(
+            "<base href='https://{base}/'>{}",
+            "<a href=x>y</a>".repeat(60_000)
+        );
+        assert!(text_of(&html).len() < 2 * MAX_TEXT_BYTES);
     }
 
     #[test]

@@ -31,9 +31,12 @@ users = ["you@runelink.example"]
 # The name that your provider gives itself at the start of the
 # Authentication-Results headers of emails you receive, or the domain that such
 # names end with. If it's set, messages have its result of checking who emails
-# are really from (DMARC). Only set it if your provider removes headers with its
-# name that emails already came with.
+# are really from (DMARC). Only set it if your provider removes headers with this
+# name, or any name that ends with it, that emails already came with.
 # authserv_id = "mx.google.com"
+# What folders are for, if your provider doesn't say so and their names aren't
+# English. Excluded folders aren't synced, and neither are those in them.
+# folders = { sent = "Gesendet", excluded = ["Entwürfe", "Papierkorb"] }
 
 [hosts.mailboxes.imap]
 host = "imap.example.com"
