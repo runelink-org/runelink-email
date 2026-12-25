@@ -41,8 +41,12 @@ pub enum ImapError {
     Timeout,
     #[error("the server doesn't list an inbox")]
     NoInbox,
-    // Some errors have everything that was read
-    #[error("{:.300}", .0.to_string())]
+    // Those errors have everything that was read, such as emails
+    #[error("{}", if is_unreadable(.0) {
+        "the server's answer can't be read".into()
+    } else {
+        format!("{:.300}", .0.to_string())
+    })]
     Imap(#[from] Error),
 }
 
@@ -56,15 +60,19 @@ impl ImapError {
     /// Whether the server answered with something that can't be read, which
     /// trying again won't change.
     pub fn is_unreadable(&self) -> bool {
-        match self {
-            Self::Imap(Error::Parse(_)) => true,
-            // Responses that the parser refuses
-            Self::Imap(Error::Io(error)) => {
-                error.kind() == std::io::ErrorKind::Other
-                    || error.kind() == std::io::ErrorKind::InvalidData
-            }
-            _ => false,
+        matches!(self, Self::Imap(error) if is_unreadable(error))
+    }
+}
+
+fn is_unreadable(error: &Error) -> bool {
+    match error {
+        Error::Parse(_) => true,
+        // Responses that the parser refuses
+        Error::Io(error) => {
+            error.kind() == std::io::ErrorKind::Other
+                || error.kind() == std::io::ErrorKind::InvalidData
         }
+        _ => false,
     }
 }
 
@@ -120,6 +128,8 @@ pub struct Connection {
     can_idle: bool,
     /// Whether the server says what folders are for if it is asked to.
     has_special_use: bool,
+    /// Whether the folders in the config were looked for.
+    has_checked_names: bool,
 }
 
 async fn limited<T, E: Into<ImapError>>(
@@ -166,6 +176,7 @@ impl Connection {
             can_idle: capabilities.has_str("IDLE"),
             has_special_use: capabilities.has_str("SPECIAL-USE")
                 && capabilities.has_str("LIST-EXTENDED"),
+            has_checked_names: false,
             session,
         })
     }
@@ -210,6 +221,13 @@ impl Connection {
                 Some(Folder { name, title, kind })
             })
             .await?;
+        if !std::mem::replace(&mut self.has_checked_names, true) {
+            for name in names.excluded.iter().chain(&names.sent) {
+                if !folders.iter().any(|folder| folder.title == *name) {
+                    log::warn!("The mailbox has no folder `{name}`");
+                }
+            }
+        }
         folders.retain(|folder| {
             !matches!(folder.kind, FolderKind::Excluded | FolderKind::Unused)
                 && !excluded.iter().any(|name| folder.name.starts_with(name))
@@ -354,7 +372,9 @@ impl Connection {
                     AttributeValue::InternalDate(date) => parse_date(date),
                     _ => None,
                 })?;
-                let raw = find(values, body_section)?;
+                let mut raw = find(values, body_section)?;
+                // Some servers send more than they are asked for
+                raw.truncate(MAX_EMAIL_BYTES as usize);
                 Some(RawEmail {
                     // Later emails can't be posted before one from the future
                     received_at: received_at.min(OffsetDateTime::now_utc()),

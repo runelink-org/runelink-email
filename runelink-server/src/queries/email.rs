@@ -503,15 +503,25 @@ pub async fn give_message(
     Ok(result.rows_affected() > 0)
 }
 
-/// The texts of a chain's last emails, as they were posted.
-pub async fn get_texts(
+/// An email that others in its chain may quote.
+pub struct Quotable {
+    pub body: String,
+    pub sender_name: Option<String>,
+    pub sender_address: Option<String>,
+}
+
+/// A chain's last emails, as they were posted.
+pub async fn get_quotable(
     executor: impl PgExecutor<'_>,
     chain_id: Uuid,
     limit: i64,
-) -> ApiResult<Vec<String>> {
-    let texts = sqlx::query_scalar!(
+) -> ApiResult<Vec<Quotable>> {
+    let emails = sqlx::query_as!(
+        Quotable,
         r#"
-        SELECT m.body AS "body!"
+        SELECT m.body AS "body!",
+            m.metadata -> 'email' -> 'from' ->> 'name' AS sender_name,
+            m.metadata -> 'email' -> 'from' ->> 'address' AS sender_address
         FROM emails e
         JOIN messages m ON m.id = e.message_id
         WHERE e.chain_id = $1 AND m.body IS NOT NULL
@@ -523,7 +533,7 @@ pub async fn get_texts(
     )
     .fetch_all(executor)
     .await?;
-    Ok(texts)
+    Ok(emails)
 }
 
 /// The message of a chain's email with this ID, and its text channel.

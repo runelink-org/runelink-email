@@ -35,7 +35,8 @@ users = ["you@runelink.example"]
 # name, or any name that ends with it, that emails already came with.
 # authserv_id = "mx.google.com"
 # What folders are for, if your provider doesn't say so and their names aren't
-# English. Excluded folders aren't synced, and neither are those in them.
+# English. Excluded folders aren't synced, and neither are those in them. Use
+# full names, such as "INBOX.Papierkorb" if they are in another folder.
 # folders = { sent = "Gesendet", excluded = ["Entwürfe", "Papierkorb"] }
 
 [hosts.mailboxes.imap]

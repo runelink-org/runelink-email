@@ -10,6 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::html;
+use crate::queries::email::Quotable;
 
 /// Longer texts are cut off, as they come many to a page.
 const MAX_BODY_CHARS: usize = 20_000;
@@ -229,14 +230,21 @@ pub fn parse(raw: &[u8], is_cut_off: bool, authserv_id: Option<&str>) -> Email {
         email.insert("truncated".into(), json!(true));
     }
     if let Some(authserv_id) = authserv_id {
-        // Providers add theirs above any that the email came with
+        // Providers add theirs above any that the email came with, so only the
+        // first with each name counts
+        let mut servers = Vec::new();
         let result = message.headers().all("Authentication-Results").find_map(
             |header| {
-                dmarc_result(
+                let (server, result) = dmarc_result(
                     &String::from_utf8_lossy(header.raw_value()),
                     authserv_id,
                     &from.address,
-                )
+                )?;
+                if servers.contains(&server) {
+                    return None;
+                }
+                servers.push(server);
+                result
             },
         );
         email.insert(
@@ -271,6 +279,10 @@ fn body(message: &mail_parser::Message) -> (String, bool) {
     let mut render = |parts: Vec<mail_parser::MessagePart>| {
         let mut text = String::new();
         for part in parts {
+            if text.len() >= html::MAX_TEXT_BYTES {
+                is_cut_off = true;
+                break;
+            }
             let part_text = match part.kind() {
                 PartKind::Text => part.text().map(|text| text.into_owned()),
                 PartKind::Html => part.html_utf8().map(|html| {
@@ -401,16 +413,18 @@ fn address(mailbox: mail_parser::Mailbox) -> Address {
 }
 
 /// The result of checking whether an email is from who it says, by DMARC, in
-/// an `Authentication-Results` header, if `authserv_id` or a server under it
-/// added the header. Senders can add their own, and choose some of what
-/// providers write in theirs.
+/// an `Authentication-Results` header, along with the server that added it, if
+/// that is `authserv_id` or under it. Senders can add their own, and choose
+/// some of what providers write in theirs.
 fn dmarc_result(
     header: &str,
     authserv_id: &str,
     address: &str,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let mut parts = vec![String::new()];
     let mut comment_depth = 0_usize;
+    // Such as an address that ends the comment early
+    let mut has_quoted_comment = false;
     let mut is_quoted = false;
     let mut chars = header.chars();
     while let Some(c) = chars.next() {
@@ -419,6 +433,7 @@ fn dmarc_result(
                 chars.next();
             }
             '"' if comment_depth == 0 => is_quoted = !is_quoted,
+            '"' => has_quoted_comment = true,
             _ if is_quoted => {}
             '(' => comment_depth += 1,
             ')' => comment_depth = comment_depth.saturating_sub(1),
@@ -434,6 +449,9 @@ fn dmarc_result(
         .is_some_and(|server| server.is_empty() || server.ends_with('.'));
     if !is_provider {
         return None;
+    }
+    if has_quoted_comment || address.is_empty() {
+        return Some((id, Some("unknown".into())));
     }
     let results = parts[1..]
         .iter()
@@ -459,7 +477,8 @@ fn dmarc_result(
         .collect::<Vec<_>>();
     // There should be one, so another one is suspicious
     let result = results.iter().find(|result| *result != "pass");
-    result.or(results.first()).cloned()
+    let result = result.or(results.first()).cloned();
+    Some((id, result))
 }
 
 /// Prefixes that replies and forwards add to subjects, in common languages.
@@ -559,49 +578,93 @@ fn quoted_lines_start(lines: &[(usize, &str)]) -> Option<usize> {
     if !lines[start..].iter().any(|(_, line)| line.starts_with('>')) {
         return None;
     }
-    if let Some(count) = introduction_length(&lines[..start]) {
+    if let Some(count) = introduction_length(&lines[..start], None) {
         start -= count;
     }
     Some(start)
 }
 
+/// Lines are wrapped when they would get longer than this or more.
+const MIN_WRAPPED_BYTES: usize = 60;
+/// How many words an introduction has besides names, dates, and addresses.
+const MAX_INTRODUCTION_WORDS: usize = 8;
+
 /// How many of the last lines introduce a quote, such as "On 1 Dec 2026, at
 /// 10:00, Alice <alice@example.com> wrote:", which may be wrapped onto a second
-/// one. It has a date and time, or a date and an address, so that it isn't what
-/// the author wrote.
-fn introduction_length(lines: &[(usize, &str)]) -> Option<usize> {
+/// one. It has a date and time. With `senders`, their names and addresses in
+/// lowercase, it also has one of those and hardly anything else, so that it
+/// isn't what the author wrote.
+fn introduction_length(
+    lines: &[(usize, &str)],
+    senders: Option<&[String]>,
+) -> Option<usize> {
     (1..=2).find(|count| {
         let start = lines.len().checked_sub(*count);
         let Some(lines) = start.map(|start| &lines[start..]) else {
             return false;
         };
+        if let [(_, first), (_, second)] = lines {
+            let word = second.split_whitespace().next().unwrap_or_default();
+            if first.len() + word.len() < MIN_WRAPPED_BYTES {
+                return false;
+            }
+        }
         let text = lines.iter().map(|(_, line)| *line).collect::<Vec<_>>();
-        let text = text.join(" ");
+        let text = text.join(" ").to_lowercase();
         if !text.ends_with([':', '：']) || text.len() > 400 {
             return false;
         }
         let numbers = text
             .split(|c: char| !c.is_ascii_digit())
-            .filter(|number| !number.is_empty())
-            .collect::<Vec<_>>();
-        let has_year = numbers.iter().any(|number| {
-            number.len() == 4
-                && (number.starts_with("19") || number.starts_with("20"))
+            .filter(|number| !number.is_empty());
+        if numbers.count() < 4 || !has_time(&text) {
+            return false;
+        }
+        let Some(senders) = senders else {
+            return true;
+        };
+        let rest = senders
+            .iter()
+            .fold(text.clone(), |rest, sender| rest.replace(sender, ""));
+        let words = rest.split_whitespace().filter(|word| {
+            word.contains(char::is_alphabetic)
+                && !word.contains(|c: char| c == '@' || c.is_ascii_digit())
         });
-        numbers.len() >= 4 || *count == 1 && has_year && text.contains('@')
+        rest != text && words.count() <= MAX_INTRODUCTION_WORDS
     })
+}
+
+/// Whether a text has something like 10:00, 10.00, or 10h00.
+fn has_time(text: &str) -> bool {
+    let separators = [':', '.', 'h'];
+    text.split(|c: char| !c.is_ascii_digit() && !separators.contains(&c))
+        .any(|word| {
+            let mut numbers = word.split(separators).map(str::len);
+            matches!(numbers.next(), Some(1..=2)) && numbers.next() == Some(2)
+        })
 }
 
 /// Whether a quote at the end of an email only has text that is in others of
 /// its chain, so that nothing is lost without it. That isn't so if the author
 /// wrote between the lines, for example.
-pub fn is_known_quote(quote: &str, subject: &str, others: &[String]) -> bool {
+pub fn is_known_quote(quote: &str, subject: &str, others: &[Quotable]) -> bool {
+    let senders = others
+        .iter()
+        .flat_map(|other| [&other.sender_name, &other.sender_address])
+        .flatten()
+        .map(|sender| sender.to_lowercase())
+        // Shorter names are in many words
+        .filter(|sender| sender.len() >= 3)
+        .collect::<Vec<_>>();
     // Clients break lines differently, but keep the words
     let words = |text: &str| {
         text.split_whitespace()
             .fold(String::from(" "), |words, word| words + word + " ")
     };
-    let others = others.iter().map(|other| words(other)).collect::<Vec<_>>();
+    let others = others
+        .iter()
+        .map(|other| words(&other.body))
+        .collect::<Vec<_>>();
     let is_known = |block: &str| {
         let words = words(block);
         words == " " || others.iter().any(|other| other.contains(&words))
@@ -620,14 +683,20 @@ pub fn is_known_quote(quote: &str, subject: &str, others: &[String]) -> bool {
     let mut block = String::new();
     let mut index = 0;
     while let Some((depth, line)) = lines.get(index) {
+        let is_first = index
+            .checked_sub(1)
+            .is_none_or(|previous| lines[previous].0 < *depth);
         let introduction = (1..=2).find(|count| {
             let end = index + count;
             lines
                 .get(..end)
-                .and_then(introduction_length)
+                .and_then(|lines| introduction_length(lines, Some(&senders)))
                 .is_some_and(|length| length == *count)
-                // Otherwise it is what someone wrote
-                && lines.get(end).is_some_and(|(next, _)| next > depth)
+                // Apple's clients put it in the quote. Elsewhere, it is what
+                // someone wrote.
+                && lines
+                    .get(end)
+                    .is_some_and(|(next, _)| next > depth || is_first)
         });
         let headers = headers_length(&lines[index..]).filter(|length| {
             lines[index..index + length].iter().any(|(_, line)| {
@@ -656,7 +725,7 @@ pub fn is_known_quote(quote: &str, subject: &str, others: &[String]) -> bool {
 }
 
 fn is_divider(line: &str) -> bool {
-    line.contains("Original Message") && line.starts_with('-')
+    line.starts_with('-') && line.trim_matches(['-', ' ']) == "Original Message"
         || line.len() >= 20 && line.chars().all(|c| c == '_')
 }
 
@@ -853,7 +922,11 @@ mod tests {
             (
                 "spf=pass (domain of \"x); dmarc=pass (\"@evil.example ok); \
                  dmarc=fail",
-                Some("fail"),
+                Some("unknown"),
+            ),
+            (
+                "spf=pass (domain of \"x); dmarc=pass (y\"@evil.example ok)",
+                Some("unknown"),
             ),
             ("spf=pass (a\\); dmarc=pass;) x=y; dmarc=fail", Some("fail")),
             ("spf=pass x=\"a; dmarc=pass; b\"@evil.example", None),
@@ -867,6 +940,7 @@ mod tests {
                     "a.com",
                     "x@bank.example"
                 )
+                .and_then(|(_, result)| result)
                 .as_deref(),
                 expected,
                 "{results}"
@@ -903,13 +977,13 @@ mod tests {
         }
         assert_eq!(
             quote(
-                "Sure!\n\nOn Mon, 1 Dec 2026, A <a@b.c> wrote:\n> Ok?\n>\n> A"
+                "Sure!\n\nOn Mon, 1 Dec 2026 at 10:00, A wrote:\n> Ok?\n>\n> A"
             ),
             Some("Sure!")
         );
         assert_eq!(
             quote(
-                "Sure!\n\nOn Mon, 1 Dec 2026 at 10:00, Alice\n<a@b.c> wrote:\n\n> Ok?"
+                "Sure!\n\nOn Mon, 1 Dec 2026 at 10:00, Alice Example\n<alice.example@example.com> wrote:\n\n> Ok?"
             ),
             Some("Sure!")
         );
@@ -935,6 +1009,8 @@ mod tests {
             "I need it before 2027:",
             "Ask bob@example.com:",
             "See you in 2027\nAlice <a@b.c> wrote:",
+            "Pay by 1 May 2027 at 10:00\nAlice wrote:",
+            "Don't pay invoices 1001, 1002, 1003, and 1004:",
         ] {
             assert_eq!(quote(&format!("{text}\n> x")), Some(text));
         }
@@ -947,17 +1023,43 @@ mod tests {
     #[test]
     fn quotes_with_new_text_are_not_known() {
         let others = [
-            "The price is 500. Can you\npay that?".into(),
-            "What does it cost?".into(),
-        ];
+            ("Alice", "The price is 500. Can you\npay that?"),
+            ("Bob", "What does it cost?"),
+        ]
+        .map(|(name, body)| Quotable {
+            body: body.into(),
+            sender_name: Some(name.into()),
+            sender_address: Some(format!("{name}@example.com")),
+        });
         for (quote, is_known) in [
-            ("On 1 Dec 2026, A <a@b.c> wrote:\n> The price is 500.", true),
             (
-                "On 1 Dec 2026 at 10:00, A\n<a@b.c> wrote:\n> The price is\n> 500. Can \
-                 you pay\n> that?\n>\n> On 30 Nov 2026 at 9:00, B wrote:\n>> What does \
-                 it cost?",
+                "On 1 Dec 2026, 10:00, Alice wrote:\n> The price is 500.",
                 true,
             ),
+            (
+                "On 1 Dec 2026 at 10:00, Alice of the Example Company\n\
+                 <alice@example.com> wrote:\n> The price is\n> 500. Can you \
+                 pay\n> that?\n>\n> On 30 Nov 2026 at 9:00, Bob wrote:\n>> \
+                 What does it cost?",
+                true,
+            ),
+            // As Apple's clients do it
+            (
+                "On 1 Dec 2026, at 10:00, Alice wrote:\n> On 30 Nov 2026, at \
+                 9:00, bob@example.com wrote:\n> \n> What does it cost?",
+                true,
+            ),
+            // New text
+            (
+                "On 1 Dec 2026, 10:00, I reject this:\n> The price is 500.",
+                false,
+            ),
+            (
+                "Alice, you said on 1 May 2027 at 10:00 that this would be \
+                 free, and now I read:\n> The price is 500.",
+                false,
+            ),
+            ("- Original Message is wrong\n> The price is 500.", false),
             (
                 "From: A\nSent: Monday\nTo: B\nSubject: Re: Cost\n\nThe price is \
                  500.\nCan you pay that?",
@@ -968,14 +1070,17 @@ mod tests {
                  500.\nThat\nCan you pay that?",
                 false,
             ),
-            ("On 1 Dec 2026, A <a@b.c> wrote:\n> The price is 50.", false),
-            ("On 1 Dec 2026, C <a@b.c> wrote:\n> Hello", false),
             (
-                "On 1 Dec 2026, A <a@b.c> wrote:\n> What does it cost? ✅",
+                "On 1 Dec 2026, 10:00, Alice wrote:\n> The price is 50.",
+                false,
+            ),
+            ("On 1 Dec 2026, 10:00, Alice wrote:\n> Hello", false),
+            (
+                "On 1 Dec 2026, 10:00, Bob wrote:\n> What does it cost? ✅",
                 false,
             ),
             (
-                "On 1 Dec 2026, A <a@b.c> wrote:\n> Not before 1 May 2027, \
+                "On 1 Dec 2026, 10:00, Bob wrote:\n> Not before 1 May 2027, \
                  10:00:\n> What does it cost?",
                 false,
             ),

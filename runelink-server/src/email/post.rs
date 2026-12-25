@@ -224,13 +224,16 @@ impl Syncer {
         let quote = email.quote_start.and_then(|start| email.body.get(start..));
         let is_quote_known = match quote {
             Some(quote) => {
-                let texts =
-                    queries::email::get_texts(pool, chain.id, QUOTABLE_EMAILS)
-                        .await?;
+                let others = queries::email::get_quotable(
+                    pool,
+                    chain.id,
+                    QUOTABLE_EMAILS,
+                )
+                .await?;
                 parse::is_known_quote(
                     quote,
                     email.subject.as_deref().unwrap_or_default(),
-                    &texts,
+                    &others,
                 )
             }
             None => false,

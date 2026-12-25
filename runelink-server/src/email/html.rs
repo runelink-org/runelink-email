@@ -19,9 +19,10 @@ const MAX_QUOTE_DEPTH: usize = 5;
 /// Longer than any host name.
 const MAX_BASE_CHARS: usize = 300;
 /// More text than this is cut off anyway.
-const MAX_TEXT_BYTES: usize = 256 * 1024;
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
-/// Read HTML until a deadline or a lot of text, returning its text and whether that is all.
+/// Read HTML until a deadline or a lot of text, returning its text and whether
+/// that is all.
 pub fn to_text(html: &str, deadline: Instant) -> (String, bool) {
     let tokenizer =
         Tokenizer::new(Sink(RefCell::default()), Default::default());
@@ -127,10 +128,14 @@ impl Writer {
             }
             // Only its host, since every link shows it
             "base" if self.base.is_none() => {
-                self.base = attribute(tag, "href").map(|href| {
-                    let base = without_spaces(href);
-                    let host = base.split('/').take(3).collect::<Vec<_>>();
-                    host.join("/").chars().take(MAX_BASE_CHARS).collect()
+                self.base = attribute(tag, "href").and_then(|href| {
+                    let base = without_spaces(href).replace('\\', "/");
+                    let (scheme, rest) = base.split_once("//")?;
+                    let host = rest.split('/').next()?;
+                    // What is before the `@` can look like another host
+                    let host = host.rsplit('@').next()?;
+                    let base = format!("{scheme}//{host}");
+                    Some(base.chars().take(MAX_BASE_CHARS).collect())
                 });
             }
             "img" => {
@@ -247,7 +252,8 @@ fn link_target(href: &str, base: Option<&str>) -> Option<String> {
                 .any(|code| scheme.eq_ignore_ascii_case(code));
             (!is_code).then_some(target)
         }
-        (_, Some(base)) if !target.starts_with("//") => {
+        // Browsers read `\` as `/`
+        (_, Some(base)) if !target.replace('\\', "/").starts_with("//") => {
             Some(format!("{target} on {base}"))
         }
         _ => Some(target),
