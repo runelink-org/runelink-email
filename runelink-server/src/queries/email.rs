@@ -476,10 +476,11 @@ pub async fn find_first_arrival(
 }
 
 /// Let the message of an email that arrived twice stand for the other one,
-/// returning whether there is one.
+/// returning whether there is one that hasn't been missing since a time.
 pub async fn give_message(
     executor: impl PgExecutor<'_>,
     email_id: Uuid,
+    missing_since: OffsetDateTime,
 ) -> ApiResult<bool> {
     let result = sqlx::query!(
         r#"
@@ -492,11 +493,14 @@ pub async fn give_message(
                 WHERE o.chain_id = given.chain_id
                     AND o.header_id = given.header_id
                     AND o.text_hash = given.text_hash
-                    AND o.message_id IS NULL AND o.missing_since IS NULL
+                    AND o.message_id IS NULL
+                    AND (o.missing_since IS NULL OR o.missing_since > $2)
+                ORDER BY o.missing_since NULLS FIRST
                 LIMIT 1
             );
         "#,
         email_id,
+        missing_since,
     )
     .execute(executor)
     .await?;
@@ -672,7 +676,8 @@ pub struct DeletedEmail {
     pub message: Option<(MessageId, TextChannelId)>,
 }
 
-/// Emails that have been missing since a time.
+/// Emails that have been missing since a time. One that was just found again
+/// still counts as missing until all folders are read.
 pub async fn get_deleted(
     executor: impl PgExecutor<'_>,
     mailbox: &str,
@@ -686,6 +691,9 @@ pub async fn get_deleted(
         LEFT JOIN messages m ON m.id = e.message_id AND m.deleted_at IS NULL
         WHERE e.mailbox = $1
             AND e.missing_since <= $2
+            AND NOT EXISTS (
+                SELECT 1 FROM email_copies c WHERE c.email_id = e.id
+            )
         ORDER BY e.received_at;
         "#,
         mailbox,

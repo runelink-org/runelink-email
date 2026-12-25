@@ -21,7 +21,10 @@ use super::{
 use crate::{
     auth::Authorization,
     error::{ApiError, ApiResult},
-    queries::{self, email::PendingEmail},
+    queries::{
+        self,
+        email::{DeletedEmail, PendingEmail},
+    },
 };
 
 /// How many emails to read from the database at once.
@@ -60,7 +63,8 @@ impl Syncer {
                 let id = email.id;
                 // One that can't be posted doesn't hold up the others, and
                 // is tried again the next time
-                if let Err(error) = self.post_email(email).await {
+                if let Err(error) = self.post_email(email, &sent_folders).await
+                {
                     log::error!("Failed to post email {id}: {error}");
                     // It may only be missing from the records
                     self.record_interrupted().await?;
@@ -108,7 +112,11 @@ impl Syncer {
     }
 
     /// Post an email as a message of its chain's post, or as a new post.
-    async fn post_email(&self, pending: PendingEmail) -> ApiResult<()> {
+    async fn post_email(
+        &self,
+        pending: PendingEmail,
+        sent_folders: &[String],
+    ) -> ApiResult<()> {
         let PendingEmail {
             id,
             received_at,
@@ -134,7 +142,8 @@ impl Syncer {
         // Its copy among the sent emails may be saved after others arrive
         if !sent
             && email.from.address == mailbox.address
-            && OffsetDateTime::now_utc() - received_at < SENT_DELAY
+            && (OffsetDateTime::now_utc() - received_at < SENT_DELAY
+                || self.may_miss_emails(Some(sent_folders)))
         {
             return Ok(());
         }
@@ -360,31 +369,17 @@ impl Syncer {
         let Some(synced_at) = self.synced_at else {
             return Ok(());
         };
-        if self.may_miss_emails() {
+        if self.may_miss_emails(None) {
             return Ok(());
         }
+        let missing_since = synced_at - MISSING_FOR;
         for email in
-            queries::email::get_deleted(pool, address, synced_at - MISSING_FOR)
-                .await?
+            queries::email::get_deleted(pool, address, missing_since).await?
         {
-            let mut tx = pool.begin().await?;
-            if queries::email::give_message(&mut *tx, email.id).await? {
-                queries::email::delete_email(&mut *tx, email.id).await?;
-                tx.commit().await?;
-                continue;
+            let id = email.id;
+            if let Err(error) = self.delete_email(email, missing_since).await {
+                log::error!("Failed to delete email {id}: {error}");
             }
-            drop(tx);
-            if let Some((message_id, text_channel_id)) = email.message {
-                self.state
-                    .actors
-                    .delete_message(
-                        text_channel_id,
-                        message_id,
-                        Authorization::host(),
-                    )
-                    .await?;
-            }
-            queries::email::delete_email(pool, email.id).await?;
         }
         for (chain_id, thread_id) in
             queries::email::get_empty_chains(pool, address).await?
@@ -402,6 +397,35 @@ impl Syncer {
             queries::email::delete_chain(pool, chain_id).await?;
         }
         Ok(())
+    }
+
+    /// Delete an email and its message, unless that stands for another.
+    async fn delete_email(
+        &self,
+        email: DeletedEmail,
+        missing_since: OffsetDateTime,
+    ) -> ApiResult<()> {
+        let pool = &*self.state.db_pool;
+        let mut tx = pool.begin().await?;
+        if queries::email::give_message(&mut *tx, email.id, missing_since)
+            .await?
+        {
+            queries::email::delete_email(&mut *tx, email.id).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        drop(tx);
+        if let Some((message_id, text_channel_id)) = email.message {
+            self.state
+                .actors
+                .delete_message(
+                    text_channel_id,
+                    message_id,
+                    Authorization::host(),
+                )
+                .await?;
+        }
+        queries::email::delete_email(pool, email.id).await
     }
 
     /// Close the posts of chains that aren't in the inbox and open the others,

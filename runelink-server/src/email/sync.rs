@@ -15,12 +15,13 @@ use crate::queries::{self, email::Copy};
 /// How many emails' headers to read at once.
 const BATCH: usize = 200;
 
-/// How long the server may refuse an email before it is left out. Until then,
-/// it holds up the others, so that they are posted in order.
+/// How long the server may refuse a folder or email before it is left out.
+/// Until then, it holds up the others, so that they are posted in order.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How long to at most leave out an email before trying it again.
 const MAX_LEFT_OUT: Duration = Duration::from_secs(60 * 60);
-/// How many emails the server may refuse before it seems to refuse all.
+/// How many emails in a row the server may refuse before it seems to refuse the
+/// whole folder.
 const MAX_REFUSED: usize = 10;
 /// How long nothing is taken for deleted while something can't be read, since
 /// it may have been moved there.
@@ -61,10 +62,15 @@ impl Syncer {
         .await?;
         self.unreadable
             .retain(|place, _| names.contains(&place.folder));
+        // The rest is read before returning an error, so that everything that is
+        // refused is waited for at once
+        let mut refusal = Ok(());
         for folder in folders {
-            self.sync_folder(connection, folder).await?;
+            refusal = refusal.and(self.sync_folder(connection, folder).await?);
         }
         self.is_careful = false;
+        self.suspect = None;
+        refusal?;
         queries::email::update_missing(
             &*self.state.db_pool,
             &self.config.address,
@@ -75,11 +81,17 @@ impl Syncer {
         Ok(())
     }
 
+    /// Find what changed in a folder. The inner error is what the server
+    /// refuses, if that isn't left out yet.
     pub(super) async fn sync_folder(
         &mut self,
         connection: &mut Connection,
         folder: &Folder,
-    ) -> EmailResult<()> {
+    ) -> EmailResult<Result<(), ImapError>> {
+        let folder_place = Place {
+            folder: folder.name.clone(),
+            email: None,
+        };
         let found = match connection
             .open_folder(folder, self.mailbox.synced_since)
             .await
@@ -90,22 +102,14 @@ impl Syncer {
             Err(error)
                 if error.is_refusal() && folder.kind != FolderKind::Inbox =>
             {
-                let place = Place {
-                    folder: folder.name.clone(),
-                    email: None,
-                };
-                if !self.unreadable.contains_key(&place) {
-                    log::warn!("Can't open folder {}: {error}", folder.title);
-                }
-                self.leave_out(place, Duration::ZERO);
-                return Ok(());
+                return Ok(self.note_refused(folder_place, error));
             }
             Err(error) => return Err(error.into()),
         };
         let validity = found.uid_validity;
         self.unreadable.retain(|place, _| {
             place.folder != folder.name
-                || place.email.is_some_and(|(known, uid)| {
+                || place.email.is_none_or(|(known, uid)| {
                     known == validity && found.uids.contains(&uid)
                 })
         });
@@ -179,17 +183,19 @@ impl Syncer {
             .chunks(batch)
             .map(<[_]>::to_vec)
             .collect::<VecDeque<_>>();
-        let mut refused = Vec::new();
+        let mut refusal = Ok(());
+        let mut refused_in_a_row = 0;
         while let Some(mut uids) = batches.pop_front() {
-            if refused.len() >= MAX_REFUSED {
-                break;
-            }
             let headers = match connection.headers(&uids).await {
                 Ok(headers) => headers,
                 Err(error) if error.is_refusal() => {
                     if let [uid] = uids[..] {
                         let place = place(folder, validity, uid);
-                        refused.extend(self.note_refused(place, error));
+                        refusal = refusal.and(self.note_refused(place, error));
+                        refused_in_a_row += 1;
+                        if refused_in_a_row >= MAX_REFUSED {
+                            break;
+                        }
                     } else {
                         // To find which of them it is about
                         let rest = uids.split_off(uids.len() / 2);
@@ -199,18 +205,15 @@ impl Syncer {
                     continue;
                 }
                 Err(error) => {
-                    if let [uid] = uids[..] {
-                        let place = place(folder, validity, uid);
-                        self.note_unreadable(place, &error);
-                    }
-                    self.is_careful |= error.is_unreadable();
+                    let place = place(folder, validity, uids[0]);
+                    self.note_broken(place, uids.len() == 1, &error);
                     return Err(error.into());
                 }
             };
             // Without an answer, unless they were just deleted
             uids.retain(|uid| !headers.iter().any(|it| it.uid == *uid));
             for uid in uids {
-                self.leave_out(place(folder, validity, uid), MAX_LEFT_OUT);
+                self.leave_out(place(folder, validity, uid));
             }
             for headers in headers {
                 let copy = Copy {
@@ -223,24 +226,36 @@ impl Syncer {
                 let stored = self.store(connection, headers, copy).await;
                 match stored {
                     Err(EmailError::Imap(error)) if error.is_refusal() => {
-                        refused.extend(self.note_refused(place, error));
+                        refusal = refusal.and(self.note_refused(place, error));
+                        refused_in_a_row += 1;
+                        if refused_in_a_row >= MAX_REFUSED {
+                            break;
+                        }
+                        continue;
                     }
                     Err(EmailError::Imap(error)) => {
-                        self.note_unreadable(place, &error);
+                        self.note_broken(place, true, &error);
                         return Err(error.into());
                     }
                     Err(error) => return Err(error),
                     Ok(true) => {
                         self.unreadable.remove(&place);
                     }
-                    Ok(false) => self.leave_out(place, MAX_LEFT_OUT),
+                    Ok(false) => self.leave_out(place),
                 }
+                refused_in_a_row = 0;
+            }
+            if refused_in_a_row >= MAX_REFUSED {
+                break;
             }
         }
-        match refused.pop() {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
+        if refused_in_a_row >= MAX_REFUSED {
+            // The next ones don't have to be waited for again
+            self.leave_out(folder_place);
+        } else {
+            self.unreadable.remove(&folder_place);
         }
+        Ok(refusal)
     }
 
     /// Store a copy of an email, along with the email if it is new. Returns
@@ -300,54 +315,71 @@ impl Syncer {
         Ok(true)
     }
 
-    /// Leave out an email once the server has refused it for a while. Until
-    /// then, this returns the error.
+    /// Leave out what the server refuses once it has refused that or its folder
+    /// for a while. Until then, this returns the error.
     fn note_refused(
         &mut self,
         place: Place,
         error: ImapError,
-    ) -> Option<ImapError> {
-        let refused_for = self
-            .unreadable
-            .get(&place)
-            .map_or(Duration::ZERO, |it| it.since.elapsed());
-        if refused_for < PATIENCE {
-            self.leave_out(place, Duration::ZERO);
-            return Some(error);
+    ) -> Result<(), ImapError> {
+        let folder_place = Place {
+            folder: place.folder.clone(),
+            email: None,
+        };
+        if !self.unreadable.contains_key(&place) {
+            log::warn!("The server refuses {place}: {error}");
         }
-        log::error!("Leaving out {place}, which is refused: {error}");
-        self.leave_out(place, refused_for.min(MAX_LEFT_OUT));
-        None
+        self.leave_out(place.clone());
+        let is_over = [&place, &folder_place].iter().any(|place| {
+            self.unreadable
+                .get(place)
+                .is_some_and(|it| it.since.elapsed() >= PATIENCE)
+        });
+        if is_over { Ok(()) } else { Err(error) }
     }
 
-    /// After an error that breaks the connection and would happen again, read
-    /// emails one by one, and leave out the one that causes it.
-    fn note_unreadable(&mut self, place: Place, error: &ImapError) {
-        if !error.is_unreadable() {
+    /// After an error that ends the connection while reading emails, which one
+    /// of them may cause each time. If it happens again, read them one by one,
+    /// and leave out the one that causes it.
+    fn note_broken(
+        &mut self,
+        first: Place,
+        is_only_one: bool,
+        error: &ImapError,
+    ) {
+        let is_again = self.suspect.as_ref() == Some(&first);
+        if !is_again && !error.is_unreadable() {
+            self.suspect = Some(first);
             return;
         }
-        if self.is_careful {
-            log::error!("Leaving out {place}, which can't be read: {error}");
-            self.leave_out(place, MAX_LEFT_OUT);
+        self.suspect = None;
+        self.is_careful = true;
+        if is_only_one {
+            log::error!("Leaving out {first}, which can't be read: {error}");
+            self.leave_out(first.clone());
+            if let Some(it) = self.unreadable.get_mut(&first) {
+                it.retry_at = Instant::now() + MAX_LEFT_OUT;
+            }
             self.got_further = true;
         }
-        self.is_careful = true;
     }
 
-    fn leave_out(&mut self, place: Place, wait: Duration) {
+    /// Leave out an email for as long as it couldn't be read already.
+    fn leave_out(&mut self, place: Place) {
         let now = Instant::now();
         let since = self.unreadable.get(&place).map_or(now, |it| it.since);
-        let retry_at = now + wait;
+        let retry_at = now + (now - since).min(MAX_LEFT_OUT);
         self.unreadable
             .insert(place, Unreadable { since, retry_at });
     }
 
-    /// Whether an email that seems to be deleted may only be where it can't be
-    /// read.
-    pub(super) fn may_miss_emails(&self) -> bool {
-        self.unreadable
-            .values()
-            .any(|it| it.since.elapsed() < BLOCKS_DELETING_FOR)
+    /// Whether some emails may not be known since they, or a folder, can't be
+    /// read. Such as one that seems to be deleted, but was moved there.
+    pub(super) fn may_miss_emails(&self, folders: Option<&[String]>) -> bool {
+        self.unreadable.iter().any(|(place, it)| {
+            it.since.elapsed() < BLOCKS_DELETING_FOR
+                && folders.is_none_or(|it| it.contains(&place.folder))
+        })
     }
 }
 

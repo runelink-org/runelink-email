@@ -76,8 +76,9 @@ struct Syncer {
     /// Whether an email was left out since connecting, so that the next attempt
     /// gets further.
     got_further: bool,
-    /// Whether an email was just found to be unreadable, so that they are
-    /// read one by one to find which.
+    /// The first email that was read when the connection last ended.
+    suspect: Option<Place>,
+    /// Whether to read emails one by one, to find one that can't be read.
     is_careful: bool,
     /// When the last sync of all folders started.
     synced_at: Option<OffsetDateTime>,
@@ -144,6 +145,7 @@ impl Syncer {
             ),
             unreadable: HashMap::new(),
             got_further: false,
+            suspect: None,
             is_careful: false,
             synced_at: None,
         };
@@ -189,11 +191,11 @@ impl Syncer {
                 let rest = next.saturating_duration_since(Instant::now());
                 let changed;
                 (connection, changed) = connection.wait(inbox, rest).await?;
-                if !changed {
+                if !changed || Instant::now() >= next {
                     break;
                 }
                 tokio::time::sleep(PAUSE).await;
-                self.sync_folder(&mut connection, inbox).await?;
+                self.sync_folder(&mut connection, inbox).await??;
                 self.post(&folders).await?;
             }
         }
