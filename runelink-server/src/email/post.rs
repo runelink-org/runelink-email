@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    EmailResult, Syncer, create_user,
+    Syncer, create_user,
     imap::{Folder, FolderKind},
     names_of,
     parse::{self, Address, Email},
@@ -42,11 +42,8 @@ const SENT_DELAY: time::Duration = time::Duration::minutes(3);
 const QUOTABLE_EMAILS: i64 = 50;
 
 impl Syncer {
-    pub(super) async fn post(
-        &self,
-        folders: &[Folder],
-        synced_at: OffsetDateTime,
-    ) -> EmailResult<()> {
+    /// Post new emails, oldest first.
+    pub(super) async fn post(&self, folders: &[Folder]) -> ApiResult<()> {
         let sent_folders = names_of(folders, FolderKind::Sent);
         let mut after: Option<(OffsetDateTime, Uuid)> = None;
         loop {
@@ -71,8 +68,6 @@ impl Syncer {
                 }
             }
         }
-        self.delete_missing(synced_at).await?;
-        self.update_threads(folders).await?;
         Ok(())
     }
 
@@ -267,6 +262,9 @@ impl Syncer {
                 "Unverified sender".into(),
             ];
         }
+        if address.is_empty() {
+            return vec!["Unknown sender".into()];
+        }
         if !address.is_ascii() {
             // Such as with a Cyrillic "а", to look like another address
             return vec![
@@ -284,13 +282,16 @@ impl Syncer {
         // The end shows who it is really from
         let end = address.chars().rev().take(60).collect::<Vec<_>>();
         names.push(format!("…{}", end.into_iter().rev().collect::<String>()));
-        names.push("Unknown sender".into());
         names
     }
 
     /// Delete the messages of emails that were deleted, and the posts that
-    /// nothing is left of.
-    async fn delete_missing(&self, synced_at: OffsetDateTime) -> ApiResult<()> {
+    /// nothing is left of. Only right after all folders were synced, since an
+    /// email may have moved.
+    pub(super) async fn delete_missing(
+        &self,
+        synced_at: OffsetDateTime,
+    ) -> ApiResult<()> {
         let pool = &*self.state.db_pool;
         let address = &self.mailbox.address;
         if self.may_miss_emails() {
@@ -341,7 +342,10 @@ impl Syncer {
     /// Close the posts of chains that aren't in the inbox and open the others,
     /// and note which folders they are in, as labels, and how many emails are
     /// unread.
-    async fn update_threads(&self, folders: &[Folder]) -> ApiResult<()> {
+    pub(super) async fn update_threads(
+        &self,
+        folders: &[Folder],
+    ) -> ApiResult<()> {
         let inbox = names_of(folders, FolderKind::Inbox);
         for chain in queries::email::get_chain_states(
             &*self.state.db_pool,

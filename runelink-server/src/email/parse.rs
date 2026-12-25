@@ -497,23 +497,18 @@ fn split_prefix(subject: &str) -> Option<(&str, &str)> {
         .then(|| (word, rest.trim_start()))
 }
 
-/// A hash of an email's ID and what it says, which is the same if it arrived
-/// twice, such as directly and through a list. Without an ID, only its
-/// `fingerprint` can tell.
+/// A hash of all that is kept of an email, except for what the provider added.
+/// It is the same if the email arrived twice, such as directly and through a
+/// list, but not if a forgery changes anything that people see. Without an ID,
+/// only its `fingerprint` can tell.
 pub fn text_hash(email: &Email, fingerprint: &[u8; 32]) -> [u8; 32] {
-    let Some(header_id) = &email.header_id else {
+    if email.header_id.is_none() {
         return *fingerprint;
-    };
-    let details = ["reply_to", "attachments", "attachments_count"]
-        .map(|key| json!(email.metadata.get(key)).to_string());
-    let mut parts = vec![
-        &**header_id,
-        &*email.from.address,
-        email.subject.as_deref().unwrap_or_default(),
-        &email.body,
-    ];
-    parts.extend(details.iter().map(|detail| &**detail));
-    hash(parts)
+    }
+    let mut metadata = email.metadata.clone();
+    metadata.remove("dmarc");
+    let references = json!(email.references).to_string();
+    hash([&*email.body, &references, &json!(metadata).to_string()])
 }
 
 /// A subject without what replies change about it, to compare it.
@@ -538,7 +533,8 @@ pub fn base_subject(subject: &str) -> String {
 }
 
 /// Where the text that a reply quotes at its end starts, if another email of
-/// its chain has all of it. `others` have those with what they quote. Lines
+/// its chain starts with all of it. If only a part is quoted, which part says
+/// something. `others` have those with what they quote. Lines
 /// that introduce the quote stay, since nothing else has them.
 pub fn known_quote_start(body: &str, others: &[String]) -> Option<usize> {
     let mut offset = 0;
@@ -579,7 +575,7 @@ pub fn known_quote_start(body: &str, others: &[String]) -> Option<usize> {
         .map(|(start, _)| *start)
         .find(|start| {
             let quote = words(&body[*start..]);
-            quote != " " && others.iter().any(|other| other.contains(&quote))
+            quote != " " && others.iter().any(|other| other.starts_with(&quote))
         })
         .filter(|start| !body[..*start].trim().is_empty())
 }
@@ -621,6 +617,25 @@ mod tests {
         );
         let without_id = print("From: a@a.com\r\nSubject: x\r\n\r\n");
         assert_ne!(without_id, print("From: a@a.com\r\nSubject: y\r\n\r\n"));
+    }
+
+    #[test]
+    fn a_forged_copy_has_another_text_hash() {
+        let hash = |headers: &str| {
+            let raw = format!(
+                "From: me@a.com\nMessage-ID: <1@a>\n{headers}\nSee you"
+            );
+            text_hash(&parse_text(&raw), &fingerprint(raw.as_bytes()))
+        };
+        let email = hash("To: Bo <bo@b.com>\n");
+        assert_eq!(email, hash("Received: from a list\nTo: Bo <bo@b.com>\n"));
+        for forged in [
+            "To: Bo <boss@bank.example>\n",
+            "To: Bo <bo@b.com>\nCc: x@y.z\n",
+            "To: Bo <bo@b.com>\nReferences: <2@b>\n",
+        ] {
+            assert_ne!(email, hash(forged), "{forged}");
+        }
     }
 
     #[test]
@@ -803,12 +818,6 @@ mod tests {
                  price is 500.\nCan you pay that?",
                 "Ok\n\nFrom: A\nSent: Monday\nTo: B\nSubject: Re: Cost",
             ),
-            // New text in the quote stays
-            (
-                "Ok\nAlice wrote:\n> The price is 500. Never!\n> Can you pay \
-                 that?",
-                "Ok\nAlice wrote:\n> The price is 500. Never!",
-            ),
         ] {
             let start = known_quote_start(body, &others).unwrap();
             assert_eq!(body[..start].trim_end(), visible);
@@ -816,10 +825,13 @@ mod tests {
         for body in [
             // New text
             "Ok\nAlice wrote:\n> The price is 50.",
+            "Ok\nAlice wrote:\n> The price is 500. Never!\n> Can you pay that?",
             "Ok\nBob wrote:\n> What does it cost? \u{2705}",
             "Ok\nFrom: A\nTo: B\nSubject: Cost\n\nThe price is 500.\nNo.\nCan you \
              pay that?",
             "Ok\nFrom: A\nTo: B\nSubject: Cost\n\nCan you pay that?\nNo\nCost",
+            // Only a part
+            "I can do this:\n> pay that?",
             // Not a quote, or nothing else
             "What does it cost?",
             "Ok\nWhat does it cost?",

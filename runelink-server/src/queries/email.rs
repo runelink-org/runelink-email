@@ -556,13 +556,25 @@ pub async fn get_deleted(
         .collect())
 }
 
+/// Delete an email, after which its text no longer counts as known to other
+/// emails of its chain that quote it.
 pub async fn delete_email(
     executor: impl PgExecutor<'_>,
     email_id: Uuid,
 ) -> ApiResult<()> {
-    sqlx::query!("DELETE FROM emails WHERE id = $1;", email_id)
-        .execute(executor)
-        .await?;
+    sqlx::query!(
+        r#"
+        WITH deleted AS (
+            DELETE FROM emails WHERE id = $1 RETURNING chain_id
+        )
+        UPDATE emails
+        SET hidden_quote = NULL
+        WHERE id <> $1 AND chain_id = (SELECT chain_id FROM deleted);
+        "#,
+        email_id,
+    )
+    .execute(executor)
+    .await?;
     Ok(())
 }
 

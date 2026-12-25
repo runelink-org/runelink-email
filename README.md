@@ -13,7 +13,7 @@ This fork of [RuneLink](https://github.com/runelink-org/runelink) is a host for 
 - Messages you write in a post are notes for the others who can read the mailbox. They are never sent as email. Nobody can start posts, servers, or DM channels here, or sign up.
 - Email that you delete, or move to spam or trash, is deleted here within minutes, or a day if a folder or email can't be read, since it may have moved there. A post goes with its last email, unless someone wrote notes in it, which closes it.
 - Drafts, spam, trash, and the folders in those aren't synced, and neither is email from before the time to sync (90 days before the start by default). If your provider doesn't say which folders those are, and they don't have the usual English names, list them in the config.
-- Bodies are plain text. Emails that only have HTML are turned into text that shows where links lead. Text quoted at the end of a reply is left out if the post already has all of it. Only the first 1 MiB of an email is read. Attachments are only listed.
+- Bodies are plain text. Emails that only have HTML are turned into text that shows where links lead. Text quoted at the end of a reply is left out if another email in the post starts with all of it. Only the first 1 MiB of an email is read. Attachments are only listed.
 
 Clients that show more than text can use the `email` object in metadata:
 

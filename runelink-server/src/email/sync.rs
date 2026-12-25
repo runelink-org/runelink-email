@@ -207,6 +207,7 @@ impl Syncer {
                 let place = place(folder, validity, headers.uid);
                 match self.store(connection, headers, copy).await {
                     Ok(()) => {
+                        self.retry_delay = MIN_RETRY_DELAY;
                         self.unreadable.remove(&place);
                     }
                     Err(EmailError::Imap(error)) => {
@@ -276,8 +277,6 @@ impl Syncer {
     /// connection may have failed.
     fn leave_out(&mut self, place: Place, error: &ImapError) {
         log::warn!("Can't read {place}: {error}");
-        // This goes on without it, and there may be many
-        self.retry_delay = MIN_RETRY_DELAY;
         let now = Instant::now();
         self.unreadable
             .entry(place)

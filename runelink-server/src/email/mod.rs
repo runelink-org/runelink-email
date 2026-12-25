@@ -47,7 +47,9 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 const PAUSE: Duration = Duration::from_secs(1);
 /// How long to wait after a failure, which doubles each time.
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(5);
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Trying a wrong password often can lock the account.
+const LOGIN_RETRY_DELAY: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error)]
 enum EmailError {
@@ -95,18 +97,17 @@ pub async fn run(state: AppState, config: MailboxConfig) {
     };
     loop {
         let Err(error) = syncer.run().await;
-        // Trying a wrong password often can lock the account
-        if matches!(error, EmailError::Imap(ImapError::Login(_))) {
-            syncer.retry_delay = MAX_RETRY_DELAY;
-        }
-        let delay = syncer.retry_delay;
+        let delay = match error {
+            EmailError::Imap(ImapError::Login(_)) => LOGIN_RETRY_DELAY,
+            _ => syncer.retry_delay,
+        };
         log::warn!(
             "Syncing mailbox {address} stopped and starts again in {} s: \
              {error}",
             delay.as_secs()
         );
         tokio::time::sleep(delay).await;
-        syncer.retry_delay = (delay * 2).min(MAX_RETRY_DELAY);
+        syncer.retry_delay = (syncer.retry_delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
@@ -153,7 +154,9 @@ impl Syncer {
                 .find(|folder| folder.kind == FolderKind::Inbox)
                 .ok_or(ImapError::NoInbox)?;
             let synced_at = self.sync(&mut connection, &folders).await?;
-            self.post(&folders, synced_at).await?;
+            self.post(&folders).await?;
+            self.delete_missing(synced_at).await?;
+            self.update_threads(&folders).await?;
             self.retry_delay = MIN_RETRY_DELAY;
             if !self.has_synced {
                 // Now, so that they aren't told about each old email
@@ -172,7 +175,8 @@ impl Syncer {
                 }
                 tokio::time::sleep(PAUSE).await;
                 self.sync_folder(&mut connection, inbox).await?;
-                self.post(&folders, synced_at).await?;
+                self.post(&folders).await?;
+                self.update_threads(&folders).await?;
             }
         }
     }

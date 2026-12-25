@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH deleted AS (\n            DELETE FROM emails WHERE id = $1 RETURNING chain_id\n        )\n        UPDATE emails\n        SET hidden_quote = NULL\n        WHERE id <> $1 AND chain_id = (SELECT chain_id FROM deleted);\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b781508b120e1345afa903b4890bed9b7269e8d7f1fa80ab473cd7bbbe52394f"
+}
